@@ -194,13 +194,17 @@ def ou_simulate(
     rng = np.random.default_rng(int(seed))
     dt = max(float(dt), 1e-9)
     start = float(theta if x0 is None else x0)
-    shock = sigma * math.sqrt(dt)
+    phi = math.exp(-float(kappa) * dt)
+    if abs(float(kappa)) > 1e-12:
+        shock = float(sigma) * math.sqrt(max((1.0 - phi * phi) / (2.0 * float(kappa)), 0.0))
+    else:
+        shock = float(sigma) * math.sqrt(dt)
     paths = np.empty((p, n), dtype=float)
     paths[:, 0] = start
     z = rng.normal(0.0, 1.0, size=(p, n - 1))
     for t in range(1, n):
         prev = paths[:, t - 1]
-        paths[:, t] = prev + kappa * (theta - prev) * dt + shock * z[:, t - 1]
+        paths[:, t] = float(theta) * (1.0 - phi) + phi * prev + shock * z[:, t - 1]
     lo = np.quantile(paths, 0.10, axis=0)
     mid = np.quantile(paths, 0.50, axis=0)
     hi = np.quantile(paths, 0.90, axis=0)
@@ -228,12 +232,11 @@ def ou_simulate(
     }
 
 
-def _extract_returns(values: Any, *, kind: str | None = None) -> np.ndarray:
-    """Extract a 1-D return series from ``values``, given ``kind='prices'|'returns'`` or unambiguous shape.
+def _extract_returns_with_kind(values: Any, *, kind: str | None = None) -> tuple[np.ndarray, bool]:
+    """Return ``(series, is_log_returns)``.
 
-    Refuses ambiguous series (e.g. a normalized equity curve around 1.0 without
-    an explicit ``kind``) rather than guessing and turning price levels into
-    70% daily returns.
+    ``is_log_returns`` is True when log-differenced from prices and False when
+    caller-supplied simple returns were passed directly.
     """
     inferred_kind = kind
     if inferred_kind is None and isinstance(values, dict):
@@ -244,23 +247,23 @@ def _extract_returns(values: Any, *, kind: str | None = None) -> np.ndarray:
 
     x = as_series(values)
     if x.size == 0:
-        return x
+        return x, False
 
     if inferred_kind is not None:
         k = str(inferred_kind).lower().strip()
         if k in ("prices", "price"):
             if np.any(x <= 0):
                 raise ValueError("kind='prices' requires strictly positive values (cannot take log of <= 0).")
-            return np.diff(np.log(x)) if x.size >= 2 else np.asarray([], dtype=float)
+            return (np.diff(np.log(x)) if x.size >= 2 else np.asarray([], dtype=float)), True
         if k in ("returns", "return"):
-            return x
+            return x, False
         raise ValueError(f"kind must be 'prices' or 'returns', got {kind!r}.")
 
     # Auto-detect when unambiguous; refuse ambiguous positive series near 1.0
     med = float(np.median(np.abs(x)))
     if np.all(x > 0):
         if med > 1.5:
-            return np.diff(np.log(x)) if x.size >= 2 else np.asarray([], dtype=float)
+            return (np.diff(np.log(x)) if x.size >= 2 else np.asarray([], dtype=float)), True
         raise ValueError(
             f"Ambiguous all-positive series with median {med:.4f}; "
             "pass kind='prices' (e.g. normalized equity curve) or kind='returns' explicitly."
@@ -270,7 +273,13 @@ def _extract_returns(values: Any, *, kind: str | None = None) -> np.ndarray:
             f"Ambiguous series with non-positive values and median |x|={med:.4f}; "
             "pass kind='prices' or kind='returns' explicitly."
         )
-    return x
+    return x, False
+
+
+def _extract_returns(values: Any, *, kind: str | None = None) -> np.ndarray:
+    """Extract a 1-D return series from ``values``, given ``kind='prices'|'returns'`` or unambiguous shape."""
+    r, _is_log = _extract_returns_with_kind(values, kind=kind)
+    return r
 
 
 def gbm_calibrate(values: Any, *, kind: str | None = None) -> dict[str, Any]:
@@ -278,8 +287,11 @@ def gbm_calibrate(values: Any, *, kind: str | None = None) -> dict[str, Any]:
     x = as_series(values)
     if x.size < 3 and kind != "returns":
         return {"mu": None, "sigma": None, "n_obs": int(x.size), "method": "gbm"}
-    r = _extract_returns(values, kind=kind)
+    r, is_log = _extract_returns_with_kind(values, kind=kind)
     r = r[np.isfinite(r)]
+    if not is_log:
+        r = r[r > -1.0]
+        r = np.log1p(r)
     if r.size < 2:
         return {"mu": None, "sigma": None, "n_obs": int(x.size), "method": "gbm"}
     return {
@@ -291,7 +303,7 @@ def gbm_calibrate(values: Any, *, kind: str | None = None) -> dict[str, Any]:
 
 
 def jump_calibrate(values: Any, *, z: float = 3.0, kind: str | None = None) -> dict[str, Any]:
-    """Merton-style split: diffusion vs rare jumps at |r| > z * robust scale."""
+    """Merton-style split: diffusion vs rare jumps at |r - median| > z * robust scale."""
     x = as_series(values)
     n = int(x.size)
     empty = {
@@ -311,10 +323,11 @@ def jump_calibrate(values: Any, *, z: float = 3.0, kind: str | None = None) -> d
     if r.size < MIN_OBS:
         empty["n_obs"] = int(r.size)
         return empty
-    mad = float(np.median(np.abs(r - np.median(r)))) * 1.4826
+    med_r = float(np.median(r))
+    mad = float(np.median(np.abs(r - med_r))) * 1.4826
     scale = mad if mad > 1e-12 else float(r.std(ddof=1))
     thresh = float(z) * scale
-    jumps = np.abs(r) > thresh
+    jumps = np.abs(r - med_r) > thresh
     n_j = int(jumps.sum())
     diff = r[~jumps]
     jmp = r[jumps]
@@ -332,7 +345,7 @@ def jump_calibrate(values: Any, *, z: float = 3.0, kind: str | None = None) -> d
 
 
 def garch_calibrate(values: Any, *, kind: str | None = None, maxiter: int | None = None) -> dict[str, Any]:
-    """GARCH(1,1) QMLE fit on percent returns (r * 100), rescaled to decimal units.
+    """GARCH(1,1) QMLE fit on demeaned percent returns ((r - mu) * 100), rescaled to decimal units.
 
     Persistence is alpha + beta, clipped below 1. Reports ``converged=False``
     (and ``None`` parameter estimates, never silently returning ``x0``) when
@@ -372,9 +385,12 @@ def garch_calibrate(values: Any, *, kind: str | None = None, maxiter: int | None
     if n < MIN_OBS:
         return empty
 
-    # Fit on percent returns (r * 100) so omega, alpha, and beta are O(0.01..1.0),
+    # Demean before fitting so non-zero drift does not inflate conditional variance.
+    # Fit on percent residuals (eps * 100) so omega, alpha, beta are O(0.01..1.0),
     # then rescale omega and var_path by 1e-4 back to decimal return units.
-    r_pct = r * 100.0
+    mu_r = float(r.mean())
+    eps = r - mu_r
+    r_pct = eps * 100.0
     var0_pct = float(np.mean(r_pct**2))
     if not math.isfinite(var0_pct) or var0_pct <= 1e-18:
         return empty
@@ -443,14 +459,15 @@ def garch_calibrate(values: Any, *, kind: str | None = None, maxiter: int | None
     persist = alpha + beta
     s2 = var0
     var_path = np.empty(n)
-    for i, x_t in enumerate(r):
+    for i, e_t in enumerate(eps):
         s2 = max(s2, 1e-18)
         var_path[i] = s2
-        s2 = omega + alpha * x_t * x_t + beta * s2
+        s2 = omega + alpha * e_t * e_t + beta * s2
     vol = np.sqrt(var_path)
     return {
-        "mu": round(float(r.mean()), _RND),
-        "omega": round(omega, _RND),
+        "mu": round(mu_r, _RND),
+        # Keep full precision for omega (daily omega is O(1e-7..1e-5); rounding to 6dp truncates it to 0.0).
+        "omega": float(omega),
         "alpha": round(alpha, _RND),
         "beta": round(beta, _RND),
         "persistence": round(persist, _RND),
@@ -460,6 +477,11 @@ def garch_calibrate(values: Any, *, kind: str | None = None, maxiter: int | None
         "vol_path": sketch_curve(vol),
         "var_path": var_path,
     }
+
+
+def _cal_float(cal: dict[str, Any], key: str, default: float) -> float:
+    val = cal.get(key)
+    return float(default if val is None else val)
 
 
 def _simulate_returns(dgp: str, n: int, cal: dict[str, Any], rng: np.random.Generator) -> np.ndarray:
@@ -488,21 +510,21 @@ def _simulate_returns(dgp: str, n: int, cal: dict[str, Any], rng: np.random.Gene
             return x_pos[1:] / x_pos[:-1] - 1.0
         return np.expm1(np.diff(x))
     if dgp == "jump":
-        mu = float(cal.get("mu") or 0.0)
-        sig = float(cal.get("sigma") or 0.01)
-        lam = float(cal.get("jump_lambda") or 0.0)
-        jmu = float(cal.get("jump_mu") or 0.0)
-        jsig = float(cal.get("jump_sigma") or 0.0)
+        mu = _cal_float(cal, "mu", 0.0)
+        sig = _cal_float(cal, "sigma", 0.01)
+        lam = _cal_float(cal, "jump_lambda", 0.0)
+        jmu = _cal_float(cal, "jump_mu", 0.0)
+        jsig = _cal_float(cal, "jump_sigma", 0.0)
         r = rng.normal(mu, max(sig, 1e-12), n)
         jumps = rng.random(n) < lam
         r = r + jumps * rng.normal(jmu, max(jsig, 1e-12), n)
         return r
     if dgp == "garch":
-        mu = float(cal.get("mu") or 0.0)
-        omega = float(cal.get("omega") or 1e-6)
-        alpha = float(cal.get("alpha") or 0.05)
-        beta = float(cal.get("beta") or 0.9)
-        s2 = omega / max(1.0 - alpha - beta, 1e-6)
+        mu = _cal_float(cal, "mu", 0.0)
+        omega = _cal_float(cal, "omega", 1e-6)
+        alpha = _cal_float(cal, "alpha", 0.05)
+        beta = _cal_float(cal, "beta", 0.9)
+        s2 = max(omega / max(1.0 - alpha - beta, 1e-6), 1e-18)
         r = np.empty(n, dtype=float)
         eps_prev = 0.0
         for t in range(n):
@@ -511,8 +533,8 @@ def _simulate_returns(dgp: str, n: int, cal: dict[str, Any], rng: np.random.Gene
             r[t] = mu + eps_t
             eps_prev = eps_t
         return r
-    mu = float(cal.get("mu") or 0.0)
-    sig = float(cal.get("sigma") or 0.01)
+    mu = _cal_float(cal, "mu", 0.0)
+    sig = _cal_float(cal, "sigma", 0.01)
     return np.expm1(rng.normal(mu, max(sig, 1e-12), n))
 
 
@@ -530,9 +552,9 @@ def dgp_stress(
     """Replay a series (or backtest) under Monte Carlo draws from a named DGP.
 
     Default: Sharpe of each simulated return path. If `backtest_fn` is supplied
-    it is called as `backtest_fn(data={"close": prices})` on a GBM-style close
-    rebuilt from the simulated returns; a failing call falls back to the
-    return-path Sharpe so a stress still reports.
+    it is called as `backtest_fn(data={"close": prices})` on closes rebuilt
+    from the simulated returns. Only usable strategy results contribute to
+    that distribution. Failed or undefined replays count toward n_failed.
     """
     x = as_series(values)
     name = str(dgp or "gbm").lower()
@@ -561,13 +583,9 @@ def dgp_stress(
                 try:
                     raw = backtest_fn(data={"close": px.tolist()})
                     series = as_series(raw)
-                    s = (
-                        _sharpe(series, risk_free_rate=risk_free_rate, periods_per_year=periods_per_year)
-                        if series.size
-                        else _sharpe(r, risk_free_rate=risk_free_rate, periods_per_year=periods_per_year)
-                    )
+                    s = _sharpe(series, risk_free_rate=risk_free_rate, periods_per_year=periods_per_year)
                 except Exception:
-                    s = _sharpe(r, risk_free_rate=risk_free_rate, periods_per_year=periods_per_year)
+                    continue
             else:
                 s = _sharpe(r, risk_free_rate=risk_free_rate, periods_per_year=periods_per_year)
             if s is not None and math.isfinite(s):
@@ -585,6 +603,7 @@ def dgp_stress(
             "n_trials": p,
             "n_trials_source": "monte_carlo",
             "n_ok": int(arr.size),
+            **({"n_failed": p - int(arr.size)} if backtest_fn is not None else {}),
             "sharpe_q10": None if q[0] is None else round(float(q[0]), _RND),
             "sharpe_q50": None if q[1] is None else round(float(q[1]), _RND),
             "sharpe_q90": None if q[2] is None else round(float(q[2]), _RND),

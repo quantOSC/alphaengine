@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to Semantic Versioning (with computed golden values
 treated as part of the public contract).
 
+## [3.0.0] - 2026-12-21
+
+### 3.0.0 output changes
+
+- Recompute studies before comparing results across major versions. Keep 2.0.5 for exact historical replay.
+- Risk parity is invariant to covariance scaling. Backtests mark positions at the execution clock and account for cash, borrow and costs. Walk-forward tests preserve out-of-sample boundaries.
+- Correct trial adjustment, variance and tie handling, date alignment, option sensitivities, process calibration and stress conventions. Missing observations stay distinct from zero.
+- Add an optional offline MCP server and portable computation receipts. The local server exposes deterministic tools only. Hosted workspace access requires a Firm entitlement.
+
 ## [2.0.5] - 2026-11-16
 
 ### Fixed

@@ -10,6 +10,7 @@ the in-sample fit slice and the out-of-sample evaluation slice (`QOS-151`).
 from __future__ import annotations
 
 import inspect
+import math
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
@@ -138,19 +139,34 @@ def walk_forward(
     if n < n_windows * 8:
         raise ValueError(f"walk-forward needs a longer record: {n} observations for {n_windows} windows")
 
-    # Expanding windows: window i uses data[:is_end] for IS, skips [is_end:oos_start]
-    # (`purge_bars`), and evaluates OOS on data[oos_start:cut].
+    # Expanding windows with disjoint OOS folds: window i uses data[:is_end] for IS,
+    # skips [is_end:oos_start] (`purge_bars`), and evaluates OOS on data[oos_start:cut]
+    # where oos_start >= prev_cut so no OOS bar is scored across multiple folds.
     windows: list[dict[str, Any]] = []
+    prev_cut = 0
     for i in range(n_windows):
         cut = int(round((i + 1) * n / n_windows))
         if cut < 16:
             win_short = {"index": i, "failed": "window_too_short", "n_obs": cut, "purge_bars": purge}
             windows.append(win_short)
             _notify_window(on_window, i, n_windows, win_short)
+            prev_cut = max(prev_cut, cut)
             continue
         oos_n = max(4, int(round(cut * oos_fraction)))
-        oos_start = cut - oos_n
+        oos_start = max(prev_cut, cut - oos_n)
+        if cut - oos_start < 4:
+            win_oos_short = {
+                "index": i,
+                "failed": "oos_too_short",
+                "n_obs": cut,
+                "purge_bars": purge,
+            }
+            windows.append(win_oos_short)
+            _notify_window(on_window, i, n_windows, win_oos_short)
+            prev_cut = max(prev_cut, cut)
+            continue
         is_end = oos_start - purge
+        prev_cut = cut
         if is_end < 8:
             win_is_short = {
                 "index": i,
@@ -182,15 +198,18 @@ def walk_forward(
             raw = backtest_fn(data=oos_data, **best) if oos_data is not None else backtest_fn(**best)
             oos = np.asarray(list(raw), dtype=float)
             sr = _sharpe(oos, risk_free_rate=risk_free_rate, periods_per_year=ppy) if oos.size else 0.0
+            sr_ann = float(sr * math.sqrt(ppy))
             win_ok = {
                 "index": i,
                 "is_end": is_end,
                 "oos_start": oos_start,
+                "oos_end": cut,
                 "purge_bars": purge,
                 "n_is": is_end,
                 "n_oos": int(oos.size),
                 "n_trials_is": result.n_trials,
                 "oos_sharpe": round(float(sr), 6),
+                "oos_sharpe_annualized": round(sr_ann, 6),
                 "failed": None,
             }
             windows.append(win_ok)
@@ -209,6 +228,11 @@ def walk_forward(
     n_grid = len(combos)
     n_trials = n_windows * n_grid
     oos_ok = [w["oos_sharpe"] for w in windows if w.get("failed") is None and "oos_sharpe" in w]
+    oos_ok_ann = [
+        w["oos_sharpe_annualized"]
+        for w in windows
+        if w.get("failed") is None and "oos_sharpe_annualized" in w
+    ]
     return {
         "engine_version": current_engine_version(),
         "n_windows": n_windows,
@@ -219,6 +243,7 @@ def walk_forward(
         "n_windows_ok": len(oos_ok),
         "n_windows_failed": n_windows - len(oos_ok),
         "mean_oos_sharpe": round(float(np.mean(oos_ok)), 6) if oos_ok else None,
+        "mean_oos_sharpe_annualized": round(float(np.mean(oos_ok_ann)), 6) if oos_ok_ann else None,
         "windows": windows,
         "data_hash": _hash_data(data) if data is not None else "",
         "annualization": build_annualization_spec(ppy),

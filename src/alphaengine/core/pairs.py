@@ -155,14 +155,15 @@ def _tls_hedge_ratio(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def _ou_half_life(spread: np.ndarray) -> float | None:
-    """Mean-reversion half-life via AR(1) on the differenced spread.
+    """Exact discrete-to-continuous OU half-life via AR(1) on differenced spread.
 
-    Δs_t = a + b·s_{t-1} + ε_t ; half_life = -ln(2)/b. None when b≥0.
+    Δs_t = a + b·s_{t-1} + ε_t  =>  half_life = -ln(2) / ln(1 + b) for -1 < b < 0.
+    Returns None when b >= 0 or b <= -1.
     """
     spread = np.asarray(spread, dtype=float)
     spread = spread[np.isfinite(spread)]
     n = len(spread)
-    if n < 30:
+    if n < 30 or float(np.std(spread)) <= 1e-12:
         return None
     s_lag = spread[:-1]
     s_diff = np.diff(spread)
@@ -172,10 +173,13 @@ def _ou_half_life(spread: np.ndarray) -> float | None:
     except np.linalg.LinAlgError:
         return None
     b = float(coefs[1])
-    if b >= 0 or not math.isfinite(b):
+    if not math.isfinite(b) or b >= -1e-12 or b <= -1.0:
         return None
-    half_life = -math.log(2.0) / b
-    if not math.isfinite(half_life) or half_life <= 0:
+    log_phi = math.log(1.0 + b)
+    if not math.isfinite(log_phi) or log_phi >= -1e-12:
+        return None
+    half_life = -math.log(2.0) / log_phi
+    if not math.isfinite(half_life) or half_life <= 0.0:
         return None
     return half_life
 
@@ -185,11 +189,11 @@ def _rolling_correlation_stability(
 ) -> dict:
     """Stability = 1 - std(rolling correlation). High = structurally consistent."""
     n = min(len(a_returns), len(b_returns))
-    if n < window + 5:
+    if n < window + 4:
         return {"stability": None, "mean_corr": None, "std_corr": None, "n_windows": 0}
 
     rolling: list[float] = []
-    for i in range(window, n):
+    for i in range(window, n + 1):
         chunk_a = a_returns[i - window : i]
         chunk_b = b_returns[i - window : i]
         if np.std(chunk_a) > 0 and np.std(chunk_b) > 0:
@@ -330,12 +334,12 @@ def compute_spread_signal(
     log_a = np.log(a)
     log_b = np.log(b)
     hedge_ratio = _tls_hedge_ratio(log_a, log_b)
-    if not math.isfinite(hedge_ratio) or abs(hedge_ratio) < 1e-9:
+    if not math.isfinite(hedge_ratio) or hedge_ratio <= 1e-9:
         return {
             "ticker_a": symbol_a,
             "ticker_b": symbol_b,
             "n_observations": n,
-            "error": "Hedge ratio degenerate",
+            "error": "Hedge ratio degenerate or non-positive (legs do not co-move positively)",
             "cointegrated": False,
         }
 
@@ -352,9 +356,11 @@ def compute_spread_signal(
     eg = engle_granger_test(log_a, log_b)
     p_value = eg.get("p_value")
 
-    recent_spread = spread[-zscore_window:]
-    mu = float(np.mean(recent_spread))
-    sigma = float(np.std(recent_spread, ddof=1)) if len(recent_spread) > 1 else 0.0
+    prior_spread = (
+        spread[-(zscore_window + 1) : -1] if len(spread) > zscore_window else spread[-zscore_window:]
+    )
+    mu = float(np.mean(prior_spread))
+    sigma = float(np.std(prior_spread, ddof=1)) if len(prior_spread) > 1 else 0.0
     current_z: float | None
     if sigma > 1e-9 and math.isfinite(spread[-1]):
         current_z = float((spread[-1] - mu) / sigma)
@@ -558,6 +564,7 @@ def find_cointegrated_pairs(
         row["fdr_pass"] = survives
         if row["cointegrated_raw"] and not survives:
             row["cointegrated"] = False
+            row["trade_signal"] = "hold"
 
     def _p(r: dict):
         p = (r.get("cointegration") or {}).get("p_value")

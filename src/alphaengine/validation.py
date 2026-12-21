@@ -11,6 +11,8 @@ from __future__ import annotations
 from .core.conventions import DEPRECATED_VERDICT_ALIASES, Verdict, normalize_verdict, verdict_from_dsr
 from .core.validation import (
     VOL_FLOOR,
+    _block_sharpe,
+    _per_period_sharpe,
     combinatorial_oos_stability,
     cpcv_score,
     deflated_sharpe,
@@ -25,10 +27,14 @@ from .core.validation import (
 )
 from .core.walkforward import walk_forward
 
+_MIN_VOL = VOL_FLOOR
+
 __all__ = [
     "DEPRECATED_VERDICT_ALIASES",
     "VOL_FLOOR",
     "Verdict",
+    "_block_sharpe",
+    "_per_period_sharpe",
     "combinatorial_oos_stability",
     "cpcv_score",
     "deflated_sharpe",

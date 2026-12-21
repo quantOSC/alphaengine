@@ -88,9 +88,11 @@ def _corr_from_cov(cov: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def denoise_cov(cov: np.ndarray, n_obs: int) -> dict[str, Any]:
     """Marchenko-Pastur clip on the correlation spectrum, mapped back to cov.
 
-    `q = n_assets / n_obs`. Eigenvalues at or below `λ+ = (1 + sqrt(q))²` are
-    replaced by their average. The diagonal of the reconstructed correlation
-    is renormalised to 1 so the result stays a covariance.
+    `q = n_assets / n_obs`. Fits noise variance `sigma2` iteratively via the
+    residual-trace fixed point (`sigma2 = (n - sum(signal_evals)) / n`), so
+    `lambda_plus = sigma2 * (1 + sqrt(q))**2` accounts for variance absorbed by
+    market/sector modes. Noise eigenvalues are replaced by their average and
+    the reconstructed correlation diagonal is renormalised to 1.
     """
     C = np.asarray(cov, dtype=float)
     if C.ndim != 2 or C.shape[0] != C.shape[1]:
@@ -98,11 +100,22 @@ def denoise_cov(cov: np.ndarray, n_obs: int) -> dict[str, Any]:
     n = C.shape[0]
     n_obs = max(int(n_obs), 1)
     q = n / float(n_obs)
-    lambda_plus = (1.0 + math.sqrt(q)) ** 2
+    mp_factor = (1.0 + math.sqrt(q)) ** 2
     corr, vol = _corr_from_cov(C)
     evals, evecs = np.linalg.eigh(corr)
     evals = np.clip(evals, 0.0, None)
+    sigma2 = 1.0
+    lambda_plus = mp_factor
     noise = evals <= lambda_plus + 1e-12
+    for _ in range(8):
+        signal_sum = float(evals[~noise].sum())
+        new_sigma2 = min(1.0, max(1e-6, (float(n) - signal_sum) / max(float(n), 1.0)))
+        new_lp = new_sigma2 * mp_factor
+        new_noise = evals <= new_lp + 1e-12
+        if np.array_equal(new_noise, noise) and abs(new_sigma2 - sigma2) < 1e-9:
+            sigma2, lambda_plus, noise = new_sigma2, new_lp, new_noise
+            break
+        sigma2, lambda_plus, noise = new_sigma2, new_lp, new_noise
     n_signal = int((~noise).sum())
     cleaned = evals.copy()
     if noise.any():
@@ -116,6 +129,7 @@ def denoise_cov(cov: np.ndarray, n_obs: int) -> dict[str, Any]:
         "cov": cov_d,
         "n_signal_eigenvalues": n_signal,
         "n_noise_eigenvalues": int(noise.sum()),
+        "sigma2": round(float(sigma2), _RND),
         "lambda_plus": round(float(lambda_plus), _RND),
         "q": round(float(q), _RND),
         "n_assets": n,

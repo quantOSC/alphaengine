@@ -40,6 +40,12 @@ def hamilton_regime(values: list[float] | np.ndarray) -> dict:
 
     def nll(theta: np.ndarray) -> float:
         mu0, mu1, log_s0, log_s1, z00, z11 = (float(v) for v in theta)
+        if not all(math.isfinite(v) for v in (mu0, mu1, log_s0, log_s1, z00, z11)):
+            return 1e12
+        log_s0 = max(-14.0, min(10.0, log_s0))
+        log_s1 = max(-14.0, min(10.0, log_s1))
+        z00 = max(-12.0, min(12.0, z00))
+        z11 = max(-12.0, min(12.0, z11))
         s0, s1 = math.exp(log_s0), math.exp(log_s1)
         if s0 < 1e-8 or s1 < 1e-8:
             return 1e12
@@ -52,12 +58,22 @@ def hamilton_regime(values: list[float] | np.ndarray) -> dict:
             return 1e12
         return -ll
 
+    y_std = max(float(y.std(ddof=1)), 1e-6)
+    mu_lo, mu_hi = float(y.min()) - 5.0 * y_std, float(y.max()) + 5.0 * y_std
     start = np.array([mu_c, mu_w, math.log(sd_c), math.log(sd_w), 2.0, 2.0])
+    bounds = [
+        (mu_lo, mu_hi),
+        (mu_lo, mu_hi),
+        (-14.0, 10.0),
+        (-14.0, 10.0),
+        (-8.0, 8.0),
+        (-8.0, 8.0),
+    ]
     try:
-        fit = minimize(nll, start, method="L-BFGS-B")
+        fit = minimize(nll, start, method="L-BFGS-B", bounds=bounds)
         fitted = fit.x
         converged = bool(fit.success)
-    except (ValueError, FloatingPointError):
+    except (ValueError, FloatingPointError, OverflowError):
         fitted = start
         converged = False
     chosen = _best_state(y, (start, fitted))
@@ -108,11 +124,16 @@ def _unpack(
         return None
     if not all(math.isfinite(v) for v in (mu0, mu1, log_s0, log_s1, z00, z11)):
         return None
-    s0, s1 = math.exp(log_s0), math.exp(log_s1)
+    if abs(log_s0) > 20.0 or abs(log_s1) > 20.0 or abs(z00) > 20.0 or abs(z11) > 20.0:
+        return None
+    try:
+        s0, s1 = math.exp(log_s0), math.exp(log_s1)
+        stay0 = 1.0 / (1.0 + math.exp(-z00))
+        stay1 = 1.0 / (1.0 + math.exp(-z11))
+    except OverflowError:
+        return None
     if s0 < 1e-8 or s1 < 1e-8:
         return None
-    stay0 = 1.0 / (1.0 + math.exp(-z00))
-    stay1 = 1.0 / (1.0 + math.exp(-z11))
     trans = np.array([[stay0, 1.0 - stay0], [1.0 - stay1, stay1]])
     if s1 < s0:
         mu0, mu1 = mu1, mu0
@@ -131,14 +152,13 @@ def _filter(
     sigmas: tuple[float, float],
     trans: np.ndarray,
 ) -> tuple[float, np.ndarray, np.ndarray]:
-    """Hamilton filter. Returns log likelihood, filtered probs now, and the path."""
-    dens = np.column_stack(
+    """Hamilton filter in log-space (log-sum-exp prevents underflow on extreme tails)."""
+    log_dens = np.column_stack(
         [
-            norm.pdf(y, loc=means[0], scale=sigmas[0]),
-            norm.pdf(y, loc=means[1], scale=sigmas[1]),
+            norm.logpdf(y, loc=means[0], scale=sigmas[0]),
+            norm.logpdf(y, loc=means[1], scale=sigmas[1]),
         ]
     )
-    # Stationary start from the stay probabilities, falling back to even.
     stay0, stay1 = float(trans[0, 0]), float(trans[1, 1])
     denom = (1.0 - stay0) + (1.0 - stay1)
     if denom <= 1e-9:
@@ -148,12 +168,16 @@ def _filter(
     ll = 0.0
     path = np.empty((y.size, 2), dtype=float)
     for t in range(y.size):
-        joint = pred * dens[t]
-        lik = float(joint.sum())
-        if lik <= 0.0 or not math.isfinite(lik):
+        log_pred = np.log(np.clip(pred, 1e-300, 1.0))
+        log_joint = log_pred + log_dens[t]
+        m = float(np.max(log_joint))
+        if not math.isfinite(m):
             return float("-inf"), pred, path
-        filt = joint / lik
+        log_lik = m + math.log(float(np.sum(np.exp(log_joint - m))))
+        if not math.isfinite(log_lik):
+            return float("-inf"), pred, path
+        filt = np.exp(log_joint - log_lik)
         path[t] = filt
-        ll += math.log(lik)
+        ll += log_lik
         pred = filt @ trans
     return ll, path[-1], path

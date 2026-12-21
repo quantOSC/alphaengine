@@ -13,6 +13,24 @@ from scipy.optimize import brentq
 from scipy.stats import norm
 
 
+def _bs_raw_price(
+    spot: float,
+    strike: float,
+    t: float,
+    vol: float,
+    rate: float,
+    q: float,
+    call: bool,
+) -> float:
+    """Unrounded European BSM price (used inside implied_vol root-finding)."""
+    d1, d2 = _d(spot, strike, t, vol, rate, q)
+    df_r = math.exp(-rate * t)
+    df_q = math.exp(-q * t)
+    if call:
+        return spot * df_q * float(norm.cdf(d1)) - strike * df_r * float(norm.cdf(d2))
+    return strike * df_r * float(norm.cdf(-d2)) - spot * df_q * float(norm.cdf(-d1))
+
+
 def black_scholes(
     *,
     spot: float,
@@ -23,13 +41,16 @@ def black_scholes(
     dividend_yield: float = 0.0,
     call: bool = True,
 ) -> dict:
-    """Price one European option and its Greeks. Vol and rate are decimals."""
+    """Price one European option and its Greeks in desk units:
+    theta per calendar day (/365), vega per 1 vol point (/100), rho per 1 rate point (/100)."""
     spot = float(spot)
     strike = float(strike)
     t = float(expiry_years)
     vol = float(vol)
     rate = float(rate)
     q = float(dividend_yield)
+    if not all(math.isfinite(x) for x in (spot, strike, t, vol, rate, q)):
+        return {"error": "all option inputs must be finite"}
     if spot <= 0 or strike <= 0 or t <= 0 or vol <= 0:
         return {"error": "spot, strike, expiry, and vol must be positive"}
     d1, d2 = _d(spot, strike, t, vol, rate, q)
@@ -39,13 +60,13 @@ def black_scholes(
     if call:
         price = spot * df_q * float(norm.cdf(d1)) - strike * df_r * float(norm.cdf(d2))
         delta = df_q * float(norm.cdf(d1))
-        rho = strike * t * df_r * float(norm.cdf(d2))
+        rho = strike * t * df_r * float(norm.cdf(d2)) / 100.0
     else:
         price = strike * df_r * float(norm.cdf(-d2)) - spot * df_q * float(norm.cdf(-d1))
         delta = df_q * (float(norm.cdf(d1)) - 1.0)
-        rho = -strike * t * df_r * float(norm.cdf(-d2))
+        rho = -strike * t * df_r * float(norm.cdf(-d2)) / 100.0
     gamma = df_q * n_d1 / (spot * vol * math.sqrt(t))
-    vega = spot * df_q * n_d1 * math.sqrt(t)
+    vega = spot * df_q * n_d1 * math.sqrt(t) / 100.0
     theta = (
         -spot * df_q * n_d1 * vol / (2.0 * math.sqrt(t))
         - (rate * strike * df_r * float(norm.cdf(d2 if call else -d2)) * (1 if call else -1))
@@ -64,6 +85,7 @@ def black_scholes(
         "expiry_years": t,
         "vol": vol,
         "rate": rate,
+        "dividend_yield": q,
         "method": "black_scholes_1973",
     }
 
@@ -80,25 +102,23 @@ def implied_vol(
 ) -> dict:
     """The vol that reprices the contract. Refused when no vol in (0.1%, 500%) matches."""
     target = float(price)
+    spot = float(spot)
+    strike = float(strike)
+    t = float(expiry_years)
+    rate = float(rate)
+    q = float(dividend_yield)
+    if not all(math.isfinite(x) for x in (target, spot, strike, t, rate, q)):
+        return {"error": "all option inputs must be finite"}
+    if spot <= 0 or strike <= 0 or t <= 0:
+        return {"error": "spot, strike, and expiry must be positive"}
 
     def gap(vol: float) -> float:
-        got = black_scholes(
-            spot=spot,
-            strike=strike,
-            expiry_years=expiry_years,
-            vol=vol,
-            rate=rate,
-            dividend_yield=dividend_yield,
-            call=call,
-        )
-        if "error" in got:
-            return 1e9
-        return float(got["price"]) - target
+        return _bs_raw_price(spot, strike, t, vol, rate, q, call) - target
 
     try:
-        vol = brentq(gap, 1e-3, 5.0)
+        vol = brentq(gap, 1e-4, 5.0)
     except ValueError:
-        return {"error": "no implied vol in (0.001, 5) matches that price"}
+        return {"error": "no implied vol in (0.0001, 5) matches that price"}
     return {"implied_vol": round(float(vol), 6), "method": "black_scholes_1973"}
 
 
@@ -109,12 +129,21 @@ def reprice(
     expiry_years: float,
     vol: float,
     rate: float,
+    dividend_yield: float = 0.0,
     spot_shock: float = 0.0,
     vol_shock: float = 0.0,
     call: bool = True,
 ) -> dict:
     """Full reprice under a spot return and an additive vol move. Not a Greek times the shock."""
-    base = black_scholes(spot=spot, strike=strike, expiry_years=expiry_years, vol=vol, rate=rate, call=call)
+    base = black_scholes(
+        spot=spot,
+        strike=strike,
+        expiry_years=expiry_years,
+        vol=vol,
+        rate=rate,
+        dividend_yield=dividend_yield,
+        call=call,
+    )
     if "error" in base:
         return base
     shocked = black_scholes(
@@ -123,6 +152,7 @@ def reprice(
         expiry_years=expiry_years,
         vol=max(vol + float(vol_shock), 1e-4),
         rate=rate,
+        dividend_yield=dividend_yield,
         call=call,
     )
     if "error" in shocked:

@@ -55,6 +55,7 @@ dependencies = [
 [project.scripts]
 alphaengine = "alphaengine.cli:main"
 ae = "alphaengine.cli:main"
+alphaengine-mcp = "alphaengine.mcp.stdio:main"
 
 [project.entry-points."alphaengine.plugins"]
 quantconnect = "alphaengine.plugins:quantconnect_plugin"
@@ -62,6 +63,7 @@ vectorbt = "alphaengine.plugins:vectorbt_plugin"
 committee_memo = "alphaengine.plugins:committee_memo_plugin"
 
 [project.optional-dependencies]
+mcp = ["mcp>=1.30,<2"]
 # Factor decomposition (OLS with HAC errors) and cointegration (ADF) need
 # statsmodels, which pulls pandas and patsy behind it. Kept OUT of the core so
 # the headline install stays at two dependencies — the sweep and the whole
@@ -95,6 +97,7 @@ auth = [
     "keyring>=24.0",
 ]
 dev = [
+    "mcp>=1.30,<2",
     "pytest>=8.0",
     "pytest-cov>=5.0",
     "build>=1.0",
@@ -117,7 +120,7 @@ dev = [
 [project.urls]
 Homepage = "https://qosai.app"
 Documentation = "https://github.com/quantOSC/alphaengine#readme"
-Migration = "https://github.com/quantOSC/alphaengine/blob/main/docs/MIGRATING_TO_2.md"
+Migration = "https://github.com/quantOSC/alphaengine/blob/main/docs/MIGRATING_TO_3.md"
 Source = "https://github.com/quantOSC/alphaengine"
 Issues = "https://github.com/quantOSC/alphaengine/issues"
 

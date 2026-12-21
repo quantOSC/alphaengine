@@ -26,6 +26,7 @@ import math
 from typing import Any
 
 import numpy as np
+from scipy.stats import rankdata
 
 from .series_shapes import series_values
 
@@ -63,42 +64,61 @@ def _series(values: Any) -> np.ndarray | None:
     return None
 
 
+def _series_with_dates(values: Any) -> tuple[np.ndarray | None, list[str] | None]:
+    if isinstance(values, dict) or (
+        isinstance(values, (list, tuple)) and len(values) and isinstance(values[0], dict)
+    ):
+        arr, dates = series_values(values)
+        return (arr, dates) if (arr.ndim == 1 and arr.size) else (None, None)
+    if isinstance(values, (list, tuple, np.ndarray)):
+        try:
+            arr = np.asarray(values, dtype=float)
+        except (TypeError, ValueError):
+            return None, None
+        return (arr, None) if (arr.ndim == 1 and arr.size) else (None, None)
+    return None, None
+
+
 def align_panel(panel: dict, *, need: int = 1) -> tuple[np.ndarray, list[str], list[str]]:
-    """Symbols with a usable series, tail-aligned. Returns (T x N, names, skipped)."""
+    """Symbols with a usable series, aligned by shared dates when dated else common tail.
+
+    Returns (T x N, names, skipped).
+    """
     if not isinstance(panel, dict):
         raise PanelShapeError("a panel is {symbol: values} — a mapping of names to series.")
-    usable: list[tuple[str, np.ndarray]] = []
+    usable_dated: list[tuple[str, dict[str, float]]] = []
+    usable_undated: list[tuple[str, np.ndarray]] = []
     skipped: list[str] = []
     for name in sorted(map(str, panel)):
-        s = _series(panel.get(name))
+        s, dates = _series_with_dates(panel.get(name))
         if s is None or len(s) < need:
             skipped.append(name)
             continue
-        usable.append((name, s))
-    if not usable:
+        if dates is not None and len(dates) == len(s):
+            usable_dated.append((name, dict(zip(dates, s.tolist(), strict=True))))
+        else:
+            usable_undated.append((name, s))
+
+    if usable_dated and not usable_undated:
+        common_dates = sorted(set.intersection(*(set(dm) for _, dm in usable_dated)))
+        if len(common_dates) >= need:
+            names = [name for name, _ in usable_dated]
+            cols = [np.asarray([dm[d] for d in common_dates], dtype=float) for _, dm in usable_dated]
+            return np.column_stack(cols), names, skipped
+        raise PanelShapeError("Dated series have insufficient common observations.")
+    if usable_dated:
+        raise PanelShapeError("Cannot align dated and undated series without a common calendar.")
+    if not usable_undated:
         return np.empty((0, 0)), [], skipped
-    # Depth is the longest usable series. Shorter names are skipped and named,
-    # not allowed to shrink the rest of the panel.
-    depth = max(len(s) for _, s in usable)
-    names: list[str] = []
-    cols: list[np.ndarray] = []
-    for name, s in usable:
-        if len(s) < depth:
-            skipped.append(name)
-            continue
-        names.append(name)
-        cols.append(s[-depth:])
-    if not names:
-        return np.empty((0, 0)), [], skipped
-    M = np.column_stack(cols)
-    return M, names, skipped
+    depth = max(len(s) for _, s in usable_undated)
+    skipped.extend(k for k, s in usable_undated if len(s) < depth)
+    names = [k for k, s in usable_undated if len(s) == depth]
+    cols = [s for _, s in usable_undated if len(s) == depth]
+    return np.column_stack(cols), names, skipped
 
 
 def _rank_1d(values: np.ndarray) -> np.ndarray:
-    order = values.argsort()
-    ranks = np.empty_like(order, dtype=float)
-    ranks[order] = np.arange(len(values), dtype=float)
-    return ranks
+    return np.asarray(rankdata(values, method="average"), dtype=float) - 1.0
 
 
 def _row_rank(row: np.ndarray) -> np.ndarray:
@@ -262,10 +282,10 @@ def neutralize(panel: dict, controls: Any = None) -> dict[str, Any]:
     return out
 
 
-def newey_west_tstat(values: Any, *, lags: int = 1) -> float | None:
-    """t-stat of the mean with Newey-West long-run variance. None when undefined.
+def newey_west_tstat(values: Any, *, lags: int | None = None) -> float | None:
+    """t-stat of the mean with Newey-West long-run variance (ddof=1). None when undefined.
 
-    `lags` is the Bartlett kernel bandwidth. Non-overlapping ICs should pass 1.
+    `lags` is the Bartlett kernel bandwidth; defaults to Newey-West (1994) automatic bandwidth.
     """
     arr = np.asarray(list(values), dtype=float)
     arr = arr[np.isfinite(arr)]
@@ -274,13 +294,16 @@ def newey_west_tstat(values: Any, *, lags: int = 1) -> float | None:
         return None
     mu = float(arr.mean())
     e = arr - mu
+    dof_scale = n / float(n - 1)
     gamma0 = float(np.dot(e, e) / n)
     lrv = gamma0
-    L = max(0, min(int(lags), n - 1))
+    auto_lags = max(1, int(math.floor(4.0 * (n / 100.0) ** (2.0 / 9.0))))
+    L = max(0, min(int(auto_lags if lags is None else lags), n - 1))
     for k in range(1, L + 1):
         gamma_k = float(np.dot(e[k:], e[:-k]) / n)
         weight = 1.0 - k / (L + 1)
         lrv += 2.0 * weight * gamma_k
+    lrv *= dof_scale
     if lrv <= 0 or not math.isfinite(lrv):
         return None
     se = math.sqrt(lrv / n)

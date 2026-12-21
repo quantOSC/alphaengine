@@ -228,10 +228,55 @@ def drawdown_anatomy(returns: Any) -> dict:
 def overlap_stats(candidate: Any, book: Any) -> dict:
     """How much of the candidate the book already owns.
 
-    Correlation and beta of the candidate's returns to the book's, on their
-    shared tail. The judgment — at what correlation an idea stops being new —
-    belongs to whoever is orchestrating, not here.
+    Correlation and beta of the candidate's returns to the book's, aligned by
+    exact date intersection when both series carry dates, else on their shared
+    tail. The judgment — at what correlation an idea stops being new — belongs
+    to whoever is orchestrating, not here.
     """
+    c_dated = isinstance(candidate, dict) or (
+        isinstance(candidate, (list, tuple)) and bool(candidate) and isinstance(candidate[0], dict)
+    )
+    b_dated = isinstance(book, dict) or (
+        isinstance(book, (list, tuple)) and bool(book) and isinstance(book[0], dict)
+    )
+    if c_dated and b_dated:
+        c_arr, c_dates = series_values(candidate)
+        b_arr, b_dates = series_values(book)
+        if (
+            c_dates is not None
+            and b_dates is not None
+            and len(c_dates) == len(c_arr)
+            and len(b_dates) == len(b_arr)
+        ):
+            c_map = dict(zip(c_dates, c_arr.tolist(), strict=True))
+            b_map = dict(zip(b_dates, b_arr.tolist(), strict=True))
+            shared = sorted(set(c_map) & set(b_map))
+            c = np.asarray([c_map[d] for d in shared], dtype=float)
+            b = np.asarray([b_map[d] for d in shared], dtype=float)
+            ok = np.isfinite(c) & np.isfinite(b)
+            c, b = c[ok], b[ok]
+            depth = int(c.size)
+            if depth < MIN_OVERLAP_OBS:
+                return {"correlation": None, "beta_to_book": None, "n_obs": depth}
+            sc, sb = float(c.std(ddof=1)), float(b.std(ddof=1))
+            if sc == 0 or sb == 0:
+                return {"correlation": None, "beta_to_book": None, "n_obs": depth}
+            cov = float(np.mean((c - c.mean()) * (b - b.mean())))
+            correlation = round(cov / (sc * sb) * depth / (depth - 1), _RND)
+            out = {
+                "correlation": correlation,
+                "beta_to_book": round(cov / (sb * sb) * depth / (depth - 1), _RND),
+                "n_obs": depth,
+            }
+            record(
+                "correlation",
+                "sample correlation of the candidate with the book, on shared dates",
+                inputs={"n_obs": depth},
+                series={"candidate": c, "book": b},
+                result=correlation,
+            )
+            return out
+
     cand, held = _returns(candidate), _returns(book)
     if cand is None or held is None:
         return {"correlation": None, "beta_to_book": None, "n_obs": 0}

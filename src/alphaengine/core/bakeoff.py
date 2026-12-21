@@ -296,12 +296,13 @@ def _earn(returns: np.ndarray, rule: str, lookback: int | None) -> np.ndarray | 
         fit = returns[half - lookback : half]
     else:
         fit = returns[:half]
-    if fit.shape[0] < 8:
+    if fit.shape[0] < 8 or (returns.shape[0] - half) < 8:
         return None
     weights = _weights(fit, rule)
     if weights is None:
         return None
-    return returns @ weights
+    # Strictly out-of-sample evaluation on the second half (never score on fit window).
+    return returns[half:] @ weights
 
 
 def _terminal_weights(
@@ -342,7 +343,7 @@ def _weights(fit: np.ndarray, rule: str) -> np.ndarray | None:
         return raw / raw.sum()
     if rule == "var_sorted":
         q05 = np.array(
-            [max(abs(float(np.quantile(fit[:, j], 0.05))), 1e-4) for j in range(n)],
+            [max(-float(np.quantile(fit[:, j], 0.05)), 1e-4) for j in range(n)],
             dtype=float,
         )
         raw = 1.0 / q05

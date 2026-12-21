@@ -66,6 +66,8 @@ _ACTION_WEIGHTS = {
 
 
 def _f(v) -> float | None:
+    if isinstance(v, bool):
+        return None
     try:
         val = float(v)
     except (TypeError, ValueError):
@@ -82,24 +84,24 @@ def _norm_price_series(series) -> dict:
             if isinstance(v, dict):
                 c = _f(v.get("close", v.get("Close", v.get("price"))))
                 o = _f(v.get("open", v.get("Open")))
-                if c is not None:
-                    out[str(k)] = {"close": c, "open": o}
+                if c is not None and c > 0:
+                    out[str(k)] = {"close": c, "open": (o if (o is not None and o > 0) else None)}
             else:
                 c = _f(v)
-                if c is not None:
+                if c is not None and c > 0:
                     out[str(k)] = {"close": c, "open": None}
     elif isinstance(series, list):
         for i, row in enumerate(series):
             if isinstance(row, dict):
-                d = str(row.get("date") or row.get("Date") or i)
+                d = str(row.get("date") or row.get("Date") or f"{i:08d}")
                 c = _f(row.get("close", row.get("Close", row.get("price"))))
                 o = _f(row.get("open", row.get("Open")))
-                if c is not None:
-                    out[d] = {"close": c, "open": o}
+                if c is not None and c > 0:
+                    out[d] = {"close": c, "open": (o if (o is not None and o > 0) else None)}
             else:
                 c = _f(row)
-                if c is not None:
-                    out[str(i)] = {"close": c, "open": None}
+                if c is not None and c > 0:
+                    out[f"{i:08d}"] = {"close": c, "open": None}
     return out
 
 
@@ -122,10 +124,14 @@ def _norm_adv_series(
             tk_dates = sorted(prices_n.get(tk, {}))
             for i, row in enumerate(s):
                 if isinstance(row, Mapping):
-                    d = str(row.get("date") or row.get("Date") or (tk_dates[i] if i < len(tk_dates) else i))
+                    d = str(
+                        row.get("date")
+                        or row.get("Date")
+                        or (tk_dates[i] if i < len(tk_dates) else f"{i:08d}")
+                    )
                     fv = _f(row.get("adv", row.get("ADV", row.get("dollar_volume", row.get("value")))))
                 else:
-                    d = tk_dates[i] if i < len(tk_dates) else str(i)
+                    d = tk_dates[i] if i < len(tk_dates) else f"{i:08d}"
                     fv = _f(row)
                 if fv is not None and fv > 0:
                     pairs.append((d, fv))
@@ -252,9 +258,10 @@ def run_backtest(
         }
 
     ppy = max(int(periods_per_year), 1)
-    slip = float(slippage_bps) / 10000.0
-    comm = float(commission_bps) / 10000.0
-    borrow_per_bar = (max(0.0, float(borrow_bps)) / 10000.0) / ppy
+    slip = max(0.0, float(slippage_bps)) / 10000.0
+    comm = max(0.0, float(commission_bps)) / 10000.0
+    borrow_bps_eff = max(0.0, float(borrow_bps or 0.0))
+    borrow_per_bar = (borrow_bps_eff / 10000.0) / ppy
     cap = abs(float(max_position_pct))
     fill_open = str(fill_timing) == "next_open"
 
@@ -292,35 +299,71 @@ def run_backtest(
     cash = float(initial_capital)
     pos = {tk: {"shares": 0.0, "avg": 0.0, "entry_date": None} for tk in prices_n}
     applied = {tk: 0.0 for tk in prices_n}
+    last_close: dict[str, float] = {}
     trades: list[dict] = []
     equity_curve: list[float] = []
     dates_out: list[str] = []
     costs_per_bar: list[float] = []
+    borrow_per_bar_list: list[float] = []
     slip_cost_total = comm_cost_total = impact_cost_total = borrow_cost_total = 0.0
     gross_notional = 0.0
     n_capacity_limited = 0
 
-    def _mark_equity(d: str) -> float:
+    def _mark_close_equity(d: str) -> float:
         eq = cash
         for tk in tickers:
+            sh = pos[tk]["shares"]
+            if sh == 0.0:
+                continue
             bar = prices_n[tk].get(d)
-            if bar and pos[tk]["shares"] != 0.0:
-                eq += pos[tk]["shares"] * bar["close"]
+            px = bar["close"] if (bar and bar["close"] > 0) else last_close.get(tk)
+            if px and px > 0:
+                eq += sh * px
+        return eq
+
+    def _mark_open_equity(d: str) -> float:
+        eq = cash
+        for tk in tickers:
+            sh = pos[tk]["shares"]
+            if sh == 0.0:
+                continue
+            bar = prices_n[tk].get(d)
+            if bar and bar.get("open") is not None and bar["open"] > 0:
+                px = bar["open"]
+            else:
+                px = last_close.get(tk)
+            if px is None and bar and bar["close"] > 0:
+                px = bar["close"]
+            if px and px > 0:
+                eq += sh * px
         return eq
 
     had_short_positions = False
     for idx, d in enumerate(all_dates):
         bar_cost = 0.0
+        bar_borrow = 0.0
         for tk in tickers:
             sh = pos[tk]["shares"]
-            if sh < 0.0:
+            if sh < -1e-12:
                 had_short_positions = True
                 if borrow_per_bar > 0.0 and idx > 0:
                     bar_b = prices_n[tk].get(d)
-                    if bar_b and bar_b["close"] > 0:
-                        b_cost = abs(sh) * bar_b["close"] * borrow_per_bar
+                    px = (
+                        bar_b["open"]
+                        if (fill_open and bar_b and bar_b.get("open") is not None and bar_b["open"] > 0)
+                        else (
+                            last_close.get(tk)
+                            if fill_open
+                            else (bar_b["close"] if (bar_b and bar_b["close"] > 0) else last_close.get(tk))
+                        )
+                    )
+                    if px is None and bar_b and bar_b["close"] > 0:
+                        px = bar_b["close"]
+                    if px and px > 0:
+                        b_cost = abs(sh) * px * borrow_per_bar
                         cash -= b_cost
                         borrow_cost_total += b_cost
+                        bar_borrow += b_cost
                         bar_cost += b_cost
 
         for tk in tickers:
@@ -340,10 +383,10 @@ def run_backtest(
             tw = targets[tk].get(ref_date, 0.0)
             if abs(tw - applied[tk]) < 1e-12:
                 continue
-            equity = _mark_equity(d)
-            target_shares = tw * equity / fillp
+            equity = _mark_open_equity(d) if fill_open else _mark_close_equity(d)
+            target_shares = (tw * equity / fillp) if equity > 0 else 0.0
             delta = target_shares - pos[tk]["shares"]
-            applied[tk] = tw
+            applied[tk] = tw if equity > 0 else 0.0
             exec_price = fillp * (1 + slip) if delta > 0 else fillp * (1 - slip)
 
             adv_tk = _resolve_adv(tk, ref_date)
@@ -353,7 +396,7 @@ def run_backtest(
                     delta *= (_maxpart * adv_tk) / cur_notional
                     n_capacity_limited += 1
                     achieved = pos[tk]["shares"] + delta
-                    applied[tk] = (achieved * fillp / equity) if equity else tw
+                    applied[tk] = (achieved * fillp / equity) if equity > 0 else tw
             if abs(delta * fillp) < 1e-9:
                 continue
             slip_cost = abs(delta) * fillp * slip
@@ -371,19 +414,27 @@ def run_backtest(
             gross_notional += abs(delta) * exec_price
             bar_cost += slip_cost + comm_cost + impact_cost
             _apply_fill(pos[tk], tk, delta, exec_price, d, trades)
-        equity_curve.append(round(_mark_equity(d), 2))
+            if pos[tk]["shares"] < -1e-12:
+                had_short_positions = True
+
+        for tk in tickers:
+            bar_c = prices_n[tk].get(d)
+            if bar_c and bar_c["close"] > 0:
+                last_close[tk] = bar_c["close"]
+
+        equity_curve.append(round(_mark_close_equity(d), 2))
         dates_out.append(d)
         costs_per_bar.append(round(bar_cost, 6))
+        borrow_per_bar_list.append(round(bar_borrow, 6))
 
-    # Close residual positions at the final close. When `liquidate_final=True`
-    # (default in 2.0), exit slippage, commission, and market impact are deducted
-    # from cash and reflected in `equity_curve[-1]` and `cost_breakdown`.
+    # A carried mark is never an executable closing price.
     last = all_dates[-1]
     liq_bar_cost = 0.0
     liquidated_any = False
     for tk in tickers:
-        if pos[tk]["shares"] != 0.0 and prices_n[tk].get(last):
-            fillp = prices_n[tk][last]["close"]
+        if pos[tk]["shares"] != 0.0:
+            bar_last = prices_n[tk].get(last)
+            fillp = bar_last["close"] if (bar_last and bar_last["close"] > 0) else None
             if not fillp or fillp <= 0:
                 continue
             delta = -pos[tk]["shares"]
@@ -406,25 +457,35 @@ def run_backtest(
             _apply_fill(pos[tk], tk, delta, exec_price, last, trades)
 
     if liquidate_final and liquidated_any and equity_curve:
-        equity_curve[-1] = round(_mark_equity(last), 2)
+        equity_curve[-1] = round(_mark_close_equity(last), 2)
         costs_per_bar[-1] = round(costs_per_bar[-1] + liq_bar_cost, 6)
 
     # Initial-capital-aware per-bar returns: bar 0 is measured against
     # `initial_capital` so bar-0 execution costs are never dropped from returns.
     returns: list[float] = []
+    returns_after_friction: list[float] = []
     init_cap_f = float(initial_capital)
+    cum_borrow = 0.0
+    prev_ex_borrow = init_cap_f
     for i, eq_val in enumerate(equity_curve):
         prev = init_cap_f if i == 0 else equity_curve[i - 1]
-        returns.append(round((eq_val - prev) / prev, 8) if prev else 0.0)
+        b_i = borrow_per_bar_list[i] if i < len(borrow_per_bar_list) else 0.0
+        cum_borrow += b_i
+        cur_ex_borrow = eq_val + cum_borrow
+        returns.append(round((eq_val - prev) / prev, 8) if prev > 0 else 0.0)
+        returns_after_friction.append(
+            round((cur_ex_borrow - prev_ex_borrow) / prev_ex_borrow, 8) if prev_ex_borrow > 0 else 0.0
+        )
+        prev_ex_borrow = cur_ex_borrow
 
     final_equity = equity_curve[-1] if equity_curve else init_cap_f
-    total_return_pct = round((final_equity / init_cap_f - 1.0) * 100.0, 4) if init_cap_f else 0.0
+    total_return_pct = round((final_equity / init_cap_f - 1.0) * 100.0, 4) if init_cap_f > 0 else 0.0
     fill_mode = "next_open" if fill_open else "close"
     costs_model = build_costs_model_spec(
         mode="simulated",
-        slippage_bps=float(slippage_bps),
-        commission_bps=float(commission_bps),
-        borrow_bps=float(borrow_bps),
+        slippage_bps=max(0.0, float(slippage_bps)),
+        commission_bps=max(0.0, float(commission_bps)),
+        borrow_bps=borrow_bps_eff,
         fill_timing=fill_mode,
         adv_source=adv_source,
         liquidate_final=bool(liquidate_final),
@@ -450,6 +511,7 @@ def run_backtest(
         "dates": dates_out,
         "equity_curve": equity_curve,
         "returns": returns,
+        "returns_after_friction": returns_after_friction,
         "trades": trades,
         "n_trades": len(trades),
         "initial_capital": init_cap_f,
@@ -464,6 +526,7 @@ def run_backtest(
             "total": round(total_costs, 2),
         },
         "costs_per_bar": costs_per_bar,
+        "borrow_per_bar": borrow_per_bar_list,
         "capacity": (
             {
                 "max_participation": _maxpart,
@@ -474,13 +537,13 @@ def run_backtest(
             else None
         ),
         "had_short_positions": had_short_positions,
-        "sealable": not (had_short_positions and float(borrow_bps) <= 0.0),
+        "sealable": not (had_short_positions and borrow_bps_eff <= 0.0),
         "costs_model": costs_model,
         "annualization": build_annualization_spec(ppy),
         "config": {
-            "slippage_bps": float(slippage_bps),
-            "commission_bps": float(commission_bps),
-            "borrow_bps": float(borrow_bps),
+            "slippage_bps": max(0.0, float(slippage_bps)),
+            "commission_bps": max(0.0, float(commission_bps)),
+            "borrow_bps": borrow_bps_eff,
             "fill_timing": fill_mode,
             "max_position_pct": cap,
             "impact_model": ("sqrt" if has_adv else None),
@@ -661,7 +724,10 @@ def _cost_report(
     ppy = max(int(periods_per_year), 1)
     gross_notional = float(bt.get("gross_traded_notional") or 0.0)
     total_cost = float(cb.get("total") or 0.0)
-    turnover_ratio = (gross_notional / init_cap) if init_cap else None
+    eq = bt.get("equity_curve")
+    pos_eq = [float(x) for x in eq if x is not None and float(x) > 0] if isinstance(eq, list) else []
+    avg_nav = (sum(pos_eq) / len(pos_eq)) if pos_eq else init_cap
+    turnover_ratio = (gross_notional / avg_nav) if avg_nav else None
     out = {
         "cost_breakdown": cb,
         "cost_drag_pct": round(total_cost / init_cap * 100.0, 4) if init_cap else None,
@@ -677,7 +743,6 @@ def _cost_report(
         "capacity": bt.get("capacity"),
     }
     cpb = bt.get("costs_per_bar")
-    eq = bt.get("equity_curve")
     if isinstance(cpb, list) and isinstance(eq, list) and len(cpb) == len(eq) and len(eq) > 1:
         from .performance import performance_report
 
@@ -690,7 +755,7 @@ def _cost_report(
         gross_rets = [
             round((gross_eq[i] - gross_eq[i - 1]) / gross_eq[i - 1], 8)
             for i in range(1, len(gross_eq))
-            if gross_eq[i - 1]
+            if gross_eq[i - 1] > 0
         ]
         gp = performance_report(
             gross_rets,
@@ -813,16 +878,19 @@ def score_backtest(
     psr_val = dsr.get("psr_vs_zero") if dsr_ok else None
     pbo_val = pbo.get("pbo") if pbo_ok else None
 
+    from .rates import cash_rate as _cash_rate
+
+    rf_annual_eff, _, _ = _cash_rate(risk_free_rate)
+    rf_per_eff = rf_annual_eff / ppy
+
     n_eff, r1 = _ar1_effective_n(returns)
     sr_pp = dsr.get("sharpe_per_period") if dsr_ok else None
     if sr_pp is None:
-        arr_len = len([r for r in returns if r is not None])
+        arr_vals = [float(r) for r in returns if r is not None]
         import numpy as _np
 
         sr_pp = (
-            _per_period_sharpe(_np.asarray([float(r) for r in returns if r is not None], dtype=float))
-            if arr_len >= 2
-            else 0.0
+            _per_period_sharpe(_np.asarray(arr_vals, dtype=float) - rf_per_eff) if len(arr_vals) >= 2 else 0.0
         )
     t_stat = float(sr_pp) * math.sqrt(n_eff)
 
@@ -838,10 +906,10 @@ def score_backtest(
             df_mat = max(mat_arr.shape[0] - 1, 1)
             trial_pvals = []
             for j in range(mat_arr.shape[1]):
-                col_j = mat_arr[:, j]
+                col_j = mat_arr[:, j] - rf_per_eff
                 sd_j = float(col_j.std(ddof=1))
                 t_j = float(col_j.mean() / sd_j * math.sqrt(mat_arr.shape[0])) if sd_j > 0 else 0.0
-                trial_pvals.append(float(2.0 * (1.0 - _stats.t.cdf(abs(t_j), df=df_mat))))
+                trial_pvals.append(float(2.0 * _stats.t.sf(abs(t_j), df=df_mat)))
 
     n_obs_val = int(dsr.get("n_obs") if dsr_ok else len([r for r in returns if r is not None]))
     hl_haircut = (
@@ -867,7 +935,10 @@ def score_backtest(
     had_short = bool(
         bt.get("had_short_positions")
         or (isinstance(bt.get("costs_model"), dict) and bt["costs_model"].get("had_short_positions"))
-        or any(float(t.get("shares", 0.0)) < 0 for t in (bt.get("trades") or []))
+        or any(
+            str(t.get("side") or "").lower() == "short" or float(t.get("shares", 0.0)) < 0
+            for t in (bt.get("trades") or [])
+        )
     )
     bt_cfg = bt.get("config") if isinstance(bt.get("config"), dict) else {}
     b_rate_raw = (

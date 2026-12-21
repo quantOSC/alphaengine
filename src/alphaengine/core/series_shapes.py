@@ -25,11 +25,16 @@ THE SEMANTICS, PINNED
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
 
 __all__ = ["series_values"]
+
+
+def _is_finite_num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
 
 
 def series_values(series: Any) -> tuple[np.ndarray, list[str] | None]:
@@ -45,11 +50,7 @@ def series_values(series: Any) -> tuple[np.ndarray, list[str] | None]:
     if isinstance(series, dict):
         # {date: close}. Sorted by key, because a mapping's order is the
         # producer's business and every check downstream reads left to right.
-        pairs = [
-            (str(k), float(v))
-            for k, v in series.items()
-            if isinstance(v, (int, float)) and not isinstance(v, bool)
-        ]
+        pairs = [(str(k), float(v)) for k, v in series.items() if _is_finite_num(v)]
         if not pairs:
             return np.empty(0), None
         pairs.sort(key=lambda kv: kv[0])
@@ -57,15 +58,21 @@ def series_values(series: Any) -> tuple[np.ndarray, list[str] | None]:
 
     if isinstance(series, (list, tuple)):
         if series and isinstance(series[0], dict):
-            rows = [r for r in series if isinstance(r, dict) and isinstance(r.get("close"), (int, float))]
+            rows = [r for r in series if isinstance(r, dict) and _is_finite_num(r.get("close"))]
+            if not rows:
+                return np.empty(0), None
+            has_all_dates = all(str(r.get("date") or "").strip() for r in rows)
+            if has_all_dates:
+                rows = sorted(rows, key=lambda r: str(r["date"]).strip())
             vals = np.asarray([float(r["close"]) for r in rows], dtype=float)
-            dates = [str(r.get("date") or "") for r in rows]
+            dates = [str(r.get("date") or "").strip() for r in rows]
             # A row shape with no date in it is still a row shape, and claiming
             # dates we do not have would turn every calendar figure into a
             # statement about the empty string.
             return vals, dates if any(dates) else None
         try:
-            return np.asarray(series, dtype=float), None
+            cleaned = [float(x) for x in series if _is_finite_num(x)]
+            return np.asarray(cleaned, dtype=float), None
         except (TypeError, ValueError):
             return np.empty(0), None
     return np.empty(0), None

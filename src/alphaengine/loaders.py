@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 from pathlib import Path
 from typing import Any
 
@@ -89,9 +90,10 @@ def _number(raw: str) -> float | None:
     if not text or text.lower() in ("na", "n/a", "nan", "null", "none", "-"):
         return None
     try:
-        return float(text)
+        val = float(text)
     except ValueError:
         return None
+    return val if math.isfinite(val) else None
 
 
 def load_delimited(text: str, *, delimiter: str | None = None) -> Any:
@@ -123,9 +125,13 @@ def load_delimited(text: str, *, delimiter: str | None = None) -> Any:
         return _long(body, date_at, symbol_at, value_at)
 
     # SERIES: a date and one column whose header is a VALUE NAME, or a single
-    # bare column of numbers.
+    # bare column of numbers. Sort chronologically by date when dated.
     if date_at is not None and value_at is not None and len(header) == 2:
-        return [v for v in (_number(r[value_at]) for r in body if len(r) > value_at) if v is not None]
+        dated_rows = sorted(
+            (r for r in body if len(r) > max(date_at, value_at)),
+            key=lambda r: (r[date_at] or "").strip(),
+        )
+        return [v for v in (_number(r[value_at]) for r in dated_rows) if v is not None]
     if len(header) == 1:
         first = _number(rows[0][0])
         start = body if first is None else rows  # an unnamed column is data, not a header

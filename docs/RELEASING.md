@@ -1,4 +1,4 @@
-# Release Runbook (`alphaengine` 2.0)
+# Release Runbook (`alphaengine` 3.0)
 
 This document describes the release engineering procedure for `alphaengine`.
 

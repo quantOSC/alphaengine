@@ -35,9 +35,11 @@ THE FIGURES DO NOT JUDGE
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
+from scipy.stats import rankdata
 
 from .panel import newey_west_tstat
 from .series_shapes import series_values
@@ -86,43 +88,97 @@ def _series(values: Any) -> np.ndarray | None:
     return None
 
 
+def _series_with_dates(values: Any) -> tuple[np.ndarray | None, list[str] | None]:
+    if isinstance(values, dict) or (
+        isinstance(values, (list, tuple)) and len(values) and isinstance(values[0], dict)
+    ):
+        arr, dates = series_values(values)
+        return (arr, dates) if (arr.ndim == 1 and arr.size) else (None, None)
+    if isinstance(values, (list, tuple, np.ndarray)):
+        try:
+            arr = np.asarray(values, dtype=float)
+        except (TypeError, ValueError):
+            return None, None
+        return (arr, None) if (arr.ndim == 1 and arr.size) else (None, None)
+    return None, None
+
+
 def _tail_panel(
     signal: dict, prices: dict, *, need: int
 ) -> tuple[np.ndarray, np.ndarray, list[str], list[str]]:
-    """Symbols present in BOTH panels, tail-aligned to a common length.
+    """Symbols present in BOTH panels, aligned on shared dates when dated else shared tail.
 
-    Returns (S, P, names, skipped): S and P are [T x N] with T the shortest
-    usable shared tail, and `skipped` names every symbol that could not be
-    used — absent from one panel, non-numeric, or shorter than `need`.
+    Returns (S, P, names, skipped): S and P are [T x N], and `skipped` names
+    every symbol that could not be used — absent from one panel, non-numeric,
+    or shorter than `need`.
     """
     if not isinstance(signal, dict) or not isinstance(prices, dict):
         raise PanelShapeError(
             "signal and prices are each {symbol: values} — a mapping per panel, the same symbols in both."
         )
-    usable: list[tuple[str, np.ndarray, np.ndarray]] = []
+    usable_dated: list[tuple[str, dict[str, float], dict[str, float]]] = []
+    usable_undated: list[tuple[str, np.ndarray, np.ndarray]] = []
     skipped: list[str] = []
     for name in sorted(set(map(str, signal)) | set(map(str, prices))):
-        s = _series(signal.get(name))
-        p = _series(prices.get(name))
+        s, s_dates = _series_with_dates(signal.get(name))
+        p, p_dates = _series_with_dates(prices.get(name))
         if s is None or p is None or len(s) < need or len(p) < need:
             skipped.append(name)
             continue
-        usable.append((name, s, p))
-    if not usable:
+        if s_dates is not None and p_dates is not None and len(s_dates) == len(s) and len(p_dates) == len(p):
+            s_map = dict(zip(s_dates, s.tolist(), strict=True))
+            p_map = dict(zip(p_dates, p.tolist(), strict=True))
+            shared = set(s_map) & set(p_map)
+            if len(shared) < need:
+                skipped.append(name)
+                continue
+            usable_dated.append((name, s_map, p_map))
+        else:
+            usable_undated.append((name, s, p))
+
+    if usable_dated and not usable_undated:
+        # Intersect dates across all dated symbols so cross-sections align on exact calendar dates.
+        common_dates = sorted(set.intersection(*(set(sm) & set(pm) for _, sm, pm in usable_dated)))
+        if len(common_dates) >= need:
+            names = [name for name, _, _ in usable_dated]
+            S = np.column_stack([[sm[d] for d in common_dates] for _, sm, _ in usable_dated]).astype(float)
+            P = np.column_stack([[pm[d] for d in common_dates] for _, _, pm in usable_dated]).astype(float)
+            return S, P, names, skipped
+        # If one outlier symbol destroyed the global date intersection, fall back to
+        # aligning each symbol on its own (s_dates & p_dates) intersection and tail-aligning.
+        for name, sm, pm in usable_dated:
+            ds = sorted(set(sm) & set(pm))
+            usable_undated.append(
+                (
+                    name,
+                    np.asarray([sm[d] for d in ds], dtype=float),
+                    np.asarray([pm[d] for d in ds], dtype=float),
+                )
+            )
+    elif usable_dated:
+        for name, sm, pm in usable_dated:
+            ds = sorted(set(sm) & set(pm))
+            usable_undated.append(
+                (
+                    name,
+                    np.asarray([sm[d] for d in ds], dtype=float),
+                    np.asarray([pm[d] for d in ds], dtype=float),
+                )
+            )
+
+    if not usable_undated:
         return np.empty((0, 0)), np.empty((0, 0)), [], skipped
 
-    depth = min(min(len(s), len(p)) for _, s, p in usable)
-    names = [name for name, _, _ in usable]
-    S = np.column_stack([s[-depth:] for _, s, _ in usable])
-    P = np.column_stack([p[-depth:] for _, _, p in usable])
+    usable_undated.sort(key=lambda item: item[0])
+    depth = min(min(len(s), len(p)) for _, s, p in usable_undated)
+    names = [name for name, _, _ in usable_undated]
+    S = np.column_stack([s[-depth:] for _, s, _ in usable_undated])
+    P = np.column_stack([p[-depth:] for _, _, p in usable_undated])
     return S, P, names, skipped
 
 
 def _rank(values: np.ndarray) -> np.ndarray:
-    order = values.argsort()
-    ranks = np.empty_like(order, dtype=float)
-    ranks[order] = np.arange(len(values), dtype=float)
-    return ranks
+    return np.asarray(rankdata(values, method="average"), dtype=float) - 1.0
 
 
 def _cross_ic(signal_row: np.ndarray, fwd_row: np.ndarray) -> float | None:
@@ -281,7 +337,8 @@ def signal_icir(
             icir = round(raw_icir, _RND)
             icir_annualized = round(raw_icir * np.sqrt(ppy / horizon), _RND)
             t_stat = round(float(arr.mean() / (sd / np.sqrt(len(ics)))), _RND)
-        nw = newey_west_tstat(arr, lags=1)
+        nw_lags = max(1, int(math.floor(4.0 * (len(ics) / 100.0) ** (2.0 / 9.0))))
+        nw = newey_west_tstat(arr, lags=nw_lags)
         t_stat_nw = None if nw is None else round(float(nw), _RND)
 
     return {

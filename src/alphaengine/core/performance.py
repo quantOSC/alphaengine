@@ -69,6 +69,7 @@ def performance_report(
     metrics are positive magnitudes.
     """
     arr = _as_1d_float(returns)
+    arr = arr[np.isfinite(arr)]
     n = arr.size
     if n < 30:
         return {
@@ -107,9 +108,9 @@ def performance_report(
     calmar = float(ann_return / abs(max_dd)) if max_dd < 0 else 0.0
 
     cut = float(np.percentile(arr, 5))
-    var95 = abs(cut)
+    var95 = max(0.0, -cut)
     tail = arr[arr <= cut]
-    cvar95 = abs(float(tail.mean())) if tail.size else var95
+    cvar95 = max(0.0, -float(tail.mean())) if tail.size else var95
 
     out: dict[str, Any] = {
         "engine_version": current_engine_version(),

@@ -80,7 +80,7 @@ def compute_var_cvar(
     reported as a positive loss fraction (and dollars at `portfolio_value`).
     """
     raw = _as_1d_float(portfolio_returns)
-    arr = raw[~np.isnan(raw)]
+    arr = raw[np.isfinite(raw)]
     n_obs = arr.size
     if n_obs < 20:
         return {"error": "need >= 20 observations", "n_obs": int(n_obs)}
@@ -132,7 +132,8 @@ def compute_var_cvar(
     h = int(horizon_days)
     samples = rng.choice(arr, size=(bootstrap_samples, n_obs), replace=True)
     boot_points = np.percentile(samples, tail_pct, axis=1)
-    boot_losses = np.maximum(0.0, -(mean * h + (boot_points - mean) * math.sqrt(h)))
+    boot_means = np.mean(samples, axis=1)
+    boot_losses = np.maximum(0.0, -(boot_means * h + (boot_points - boot_means) * math.sqrt(h)))
     lo, hi = np.percentile(boot_losses, [2.5, 97.5])
     point = _quantile_loss(float(np.percentile(arr, tail_pct)), mean, h)
     result["historical"] = {

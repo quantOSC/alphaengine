@@ -7,19 +7,17 @@ This document provides the authoritative architectural specification and referen
 ## 1. Gateway Architecture & Identity
 
 - **Server Name:** `alphaengine`
-- **Host / Deployment Endpoint:** `aemcp`
-- **Engine Version:** `2.0.5`
-- **Protocol:** Model Context Protocol (MCP) JSON-RPC over `stdio`, `sse`, or HTTP streaming.
-- **Authentication:**
-  - Deterministic calculations: 100% free, local, and keyless.
-  - Account / Hosted tools: Authenticated via QuantOS firm API key (`ae_live_*`) or active session token verified server-side on every request (HTTP 401/403 on invalid keys). No API keys or tokens are ever logged or included in responses.
-- **Data Source:** Market data references strictly use `yfinance` only. Zero third-party proprietary data vendors.
+- **Engine Version:** `3.0.0`
+- **Local:** Install `pip install "alphaengine[mcp]"` and run `alphaengine-mcp` over stdio.
+  The 22 read-only tools need no account. Inputs stay in the local process unless your client shares them.
+- **Firm:** Connect a remote client to `https://aemcp.up.railway.app/mcp` via OAuth or an org key.
+  The hosted catalog is separate. Discover its tools with `tools/list`. Firm usage follows the workspace contract.
+- **Solo:** Web-only research with a curated tool selection. No hosted MCP credential.
 
----
+## 2. Python registry
 
-## 2. All 25 Audited MCP Tools
-
-The AlphaEngine MCP gateway registers exactly **25 tools**: 22 deterministic quantitative computing tools and 3 workspace/firm account tools.
+Only deterministic entries are exported by the local server. The last three helpers affect local project files.
+They do not submit hosted jobs or authorize workspace access.
 
 | Tool Name | Type | Inputs | Outputs | State & Storage | Description |
 |:---|:---:|:---|:---|:---|:---|
@@ -51,26 +49,17 @@ The AlphaEngine MCP gateway registers exactly **25 tools**: 22 deterministic qua
 
 ---
 
-## 3. Storage & State Model (Stateless vs Account)
+## 3. Computation receipts
 
-Contrary to outdated documentation claiming the entire gateway is "stateless":
-
-1. **Deterministic Tools (`1–22`): 100% Stateless.**
-   - All deterministic primitives (`backtest`, `score_backtest`, `deflated_sharpe`, `pbo_cscv`, `combinatorial_oos_stability`, `min_track_record_length`, `harvey_liu`, `performance_report`, `var_cvar`, `screen_universe`, `fama_macbeth`, `quantile_book`, `hrp`, `risk_parity`, `vol_target`, `denoise_cov`, `detone_cov`, `ewma_cov`, `dgp_stress`, `ou_process`, `gbm_process`, `jump_process`) execute pure in-memory computations on the host.
-   - Nothing is persisted to disk, database, or external cache.
-
-2. **Account Tools (`23–25`): Persisted Workspace Records.**
-   - `my_universe`: Reads and writes the researcher's saved ticker list in `.alphaengine/universes/` in the researcher's workspace.
-   - `deliver_run`: Uploads an allowlisted research summary and CAS `RunManifest` to the firm's shared research ledger (`.alphaengine/ledger/` and portal audit trail).
-   - `run_workflow`: Submits an asynchronous workflow execution job to the hosted execution cluster and records the job ID in run history.
-
----
+Local results contain `result` and `record`. Use `alphaengine.mcp.catalog.verify(envelope, arguments)`
+to rerun the computation and compare its version, inputs and output. Hashes provide integrity checks,
+not proof of who performed the calculation. Use the same engine version and numeric environment for exact replay.
 
 ## 4. Engine Conventions & Output Standards
 
-Every tool output returning numeric or qualitative evaluation conforms to AlphaEngine 2.0 standards:
+Every tool output returning numeric or qualitative evaluation conforms to AlphaEngine 3.0 standards:
 
-1. **Live Engine Version Stamp:** Every figure and response object includes `"engine_version": "2.0.5"`.
+1. **Live Engine Version Stamp:** Every figure and response object includes `"engine_version": "3.0.0"`.
 2. **Unified Verdict Vocabulary:** Overfitting and validation tools emit the canonical 2.0 `Verdict` enum:
    - `robust` (DSR \(\ge 0.90\), PBO \(\le 0.20\), \(N > 1\))
    - `marginal` (\(0.50 \le \text{DSR} < 0.90\) or unassisted \(N \le 1\))

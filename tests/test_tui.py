@@ -135,7 +135,7 @@ def test_boot_is_a_blank_column_with_the_account_on_the_status_line() -> None:
             assert not app.query("#rail")
             assert not app.query("#stage")
             assert "ALPHAENGINE" in app.empty_text.replace(" ", "")
-            assert "2." in app.empty_text
+            assert "3." in app.empty_text
             assert "type / for the command list" in app.empty_text
             prompt = app.query_one(Input)
             assert str(prompt.placeholder).startswith("Ask")
@@ -172,7 +172,7 @@ def test_the_seal_turns_and_keeps_the_wordmark() -> None:
     still = seal(0.0).plain
     turned = seal(2.0).plain
     assert still != turned
-    assert "2." in still
+    assert "3." in still
     assert "type / for the command list" in still
     assert "the research loop, on your machine" in still
     card = details_text().plain

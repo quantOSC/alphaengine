@@ -171,7 +171,7 @@ def harvey_liu_haircut(
     sr_ann = float(sharpe_annualized)
     sr_pp = sr_ann / math.sqrt(ppy)
     t_stat = sr_pp * math.sqrt(n_eff_obs)
-    p_single = float(2.0 * (1.0 - stats.t.cdf(abs(t_stat), df=df))) if t_stat != 0.0 else 1.0
+    p_single = float(2.0 * stats.t.sf(abs(t_stat), df=df)) if t_stat != 0.0 else 1.0
 
     def _at_multiplicity(m_val: float) -> dict[str, Any]:
         m_f = max(float(m_val), 1.0)
@@ -221,7 +221,13 @@ def harvey_liu_haircut(
                 sr_adj = 0.0
                 hc_pct = 100.0 if sr_ann > 0.0 else 0.0
             else:
-                t_adj = float(max(0.0, stats.t.ppf(1.0 - p_adj / 2.0, df=df)))
+                if p_adj <= 0.0:
+                    # Extreme |t| underflowed float64 p-value to 0: haircut is 0%.
+                    t_adj = abs(t_stat)
+                else:
+                    t_adj = float(max(0.0, stats.t.isf(p_adj / 2.0, df=df)))
+                    if not math.isfinite(t_adj):
+                        t_adj = abs(t_stat)
                 sr_adj = float((t_adj / math.sqrt(n_eff_obs)) * math.sqrt(ppy))
                 hc_pct = float(max(0.0, (1.0 - sr_adj / sr_ann) * 100.0))
             return {
@@ -259,16 +265,22 @@ def harvey_liu_haircut(
 
 
 def _as_1d_float(values: ArrayLike | Sequence[float] | None) -> np.ndarray:
-    """Convert any 1-D array-like (list, ndarray, pandas Series) to a 1-D float ndarray, dropping None."""
+    """Convert any 1-D array-like (list, ndarray, pandas Series) to a finite 1-D float ndarray."""
     if values is None:
         return np.empty(0, dtype=float)
     raw = np.asarray(values)
     if raw.ndim == 0:
         item = raw.item()
-        return np.empty(0, dtype=float) if item is None else np.asarray([float(item)], dtype=float)
-    if raw.dtype.kind in ("f", "i", "u"):
-        return raw.astype(float, copy=False).ravel()
-    return np.asarray([float(r) for r in raw.ravel() if r is not None], dtype=float)
+        if item is None or isinstance(item, bool):
+            return np.empty(0, dtype=float)
+        arr = np.asarray([float(item)], dtype=float)
+    elif raw.dtype.kind in ("f", "i", "u"):
+        arr = raw.astype(float, copy=False).ravel()
+    else:
+        arr = np.asarray(
+            [float(r) for r in raw.ravel() if r is not None and not isinstance(r, bool)], dtype=float
+        )
+    return arr[np.isfinite(arr)]
 
 
 # ── Sharpe statistics ───────────────────────────────────────────────────
@@ -294,6 +306,21 @@ def _per_period_sharpe(returns: np.ndarray, *, risk_free_per_period: float = 0.0
     return float((returns.mean() - float(risk_free_per_period)) / sd)
 
 
+def _sr_variance_factor(sharpe: float, skew: float, kurtosis: float) -> float:
+    """Non-normal Sharpe sampling variance factor 1 - g3*SR + ((g4 - 1)/4)*SR^2.
+
+    Falls back to the Gaussian factor (1 + 0.5*SR^2) when small-sample unbiased
+    higher moments violate Pearson's inequality (g4 < g3^2 + 1) and produce a
+    non-positive variance estimate, rather than collapsing to 0 or 1e-9.
+    """
+    sk = skew if math.isfinite(skew) else 0.0
+    ku = kurtosis if math.isfinite(kurtosis) else 3.0
+    factor = 1.0 - sk * sharpe + ((ku - 1.0) / 4.0) * (sharpe**2)
+    if not math.isfinite(factor) or factor <= 0.0:
+        return 1.0 + 0.5 * (sharpe**2)
+    return float(factor)
+
+
 def probabilistic_sharpe_ratio(
     sharpe: float,
     n_obs: int,
@@ -307,11 +334,7 @@ def probabilistic_sharpe_ratio(
     """
     if n_obs < 2 or not math.isfinite(sharpe):
         return 0.0
-    sk = skew if math.isfinite(skew) else 0.0
-    ku = kurtosis if math.isfinite(kurtosis) else 3.0
-    denom = 1.0 - sk * sharpe + ((ku - 1.0) / 4.0) * sharpe**2
-    if denom <= 0 or not math.isfinite(denom):
-        denom = 1e-9
+    denom = _sr_variance_factor(sharpe, skew, kurtosis)
     z = (sharpe - sr_benchmark) * math.sqrt(n_obs - 1) / math.sqrt(denom)
     if not math.isfinite(z):
         return 0.0
@@ -433,9 +456,7 @@ def deflated_sharpe(
         kurt = raw_kurt if math.isfinite(raw_kurt) else 3.0
         psr0 = probabilistic_sharpe_ratio(sr, n, skew, kurt, 0.0)
 
-        sr_est_sd = (
-            math.sqrt(max(0.0, 1.0 - skew * sr + ((kurt - 1.0) / 4.0) * sr**2) / (n - 1)) if n > 1 else 0.0
-        )
+        sr_est_sd = math.sqrt(_sr_variance_factor(sr, skew, kurt) / (n - 1)) if n > 1 else 0.0
         std_for_max = (
             float(trials_sharpe_std)
             if (trials_sharpe_std is not None and float(trials_sharpe_std) > 0)
@@ -575,7 +596,8 @@ def min_track_record_length(
     skew = skew if math.isfinite(skew) else 0.0
     kurt = kurt if math.isfinite(kurt) else 3.0
     z = float(stats.norm.ppf(confidence))
-    mintrl = 1.0 + (1.0 - skew * sr + ((kurt - 1.0) / 4.0) * sr**2) * (z / (sr - sr_benchmark)) ** 2
+    var_factor = _sr_variance_factor(sr, skew, kurt)
+    mintrl = 1.0 + var_factor * (z / (sr - sr_benchmark)) ** 2
     mintrl = max(1.0, float(mintrl))
     out = {
         "engine_version": current_engine_version(),
@@ -605,16 +627,26 @@ def min_track_record_length(
 # ── PBO via CSCV ────────────────────────────────────────────────────────
 
 
-def _block_sharpe(sums: np.ndarray, sqs: np.ndarray, counts: np.ndarray, blocks: list[int]) -> np.ndarray:
-    """Per-config Sharpe over the selected blocks from precomputed moments."""
+def _block_sharpe(
+    sums: np.ndarray,
+    sqs: np.ndarray,
+    counts: np.ndarray,
+    blocks: list[int],
+    *,
+    rf_per_period: float = 0.0,
+) -> np.ndarray:
+    """Per-config sample Sharpe (ddof=1) over the selected blocks from precomputed moments."""
     s = sums[blocks].sum(axis=0)
     q = sqs[blocks].sum(axis=0)
-    c = counts[blocks].sum()
+    c = float(counts[blocks].sum())
+    if c <= 1.0:
+        return np.zeros_like(s, dtype=float)
     mean = s / c
-    var = q / c - mean**2
-    sd = np.sqrt(np.maximum(var, 0.0))
+    # Unbiased sample variance: (sum(x^2) - (sum(x))^2 / c) / (c - 1)
+    var = np.maximum((q - (s * s) / c) / (c - 1.0), 0.0)
+    sd = np.sqrt(var)
     with np.errstate(divide="ignore", invalid="ignore"):
-        return np.where(sd >= VOL_FLOOR, mean / sd, 0.0)
+        return np.where(sd >= VOL_FLOOR, (mean - float(rf_per_period)) / sd, 0.0)
 
 
 def pbo_cscv(pnl_matrix, n_splits: int = 10, max_combos: int = 2000) -> dict:
@@ -642,7 +674,14 @@ def pbo_cscv(pnl_matrix, n_splits: int = 10, max_combos: int = 2000) -> dict:
             "engine_version": current_engine_version(),
         }
     M = np.asarray(pnl_matrix, dtype=float)
-    if M.ndim != 2 or M.shape[1] < 2 or M.shape[0] < n_splits * 2:
+    if M.ndim != 2 or M.shape[1] < 2:
+        return {
+            "error": "need (T>=2S observations, N>=2 configs)",
+            "shape": list(M.shape),
+            "engine_version": current_engine_version(),
+        }
+    M = M[np.all(np.isfinite(M), axis=1)]
+    if M.shape[0] < n_splits * 2:
         return {
             "error": "need (T>=2S observations, N>=2 configs)",
             "shape": list(M.shape),
@@ -657,26 +696,55 @@ def pbo_cscv(pnl_matrix, n_splits: int = 10, max_combos: int = 2000) -> dict:
 
     block_ids = list(range(n_splits))
     half = n_splits // 2
-    combos = list(itertools.combinations(block_ids, half))
-    if len(combos) > max_combos:
-        step = max(1, len(combos) // max_combos)
-        combos = combos[::step][:max_combos]
+    total_combos = math.comb(n_splits, half)
+    if total_combos <= max_combos:
+        combos = list(itertools.combinations(block_ids, half))
+    else:
+        # Sample complementary pairs symmetrically via a fixed seeded RNG so
+        # every block appears in exactly 50% of sampled IS halves (no block-0 bias).
+        half_space = [(0, *rest) for rest in itertools.combinations(range(1, n_splits), half - 1)]
+        n_pairs = max(1, min(len(half_space), max_combos // 2))
+        rng = np.random.default_rng(0)
+        chosen_idx = rng.choice(len(half_space), size=n_pairs, replace=False)
+        combos = []
+        for ci in chosen_idx:
+            c = half_space[int(ci)]
+            c_set = set(c)
+            comp = tuple(b for b in block_ids if b not in c_set)
+            combos.append(c)
+            combos.append(comp)
 
     logits = []
     for is_blocks in combos:
-        oos_blocks = [b for b in block_ids if b not in is_blocks]
+        is_set = set(is_blocks)
+        oos_blocks = [b for b in block_ids if b not in is_set]
         is_perf = _block_sharpe(sums, sqs, counts, list(is_blocks))
         oos_perf = _block_sharpe(sums, sqs, counts, oos_blocks)
-        n_star = int(np.argmax(is_perf))
-        order = np.argsort(np.argsort(oos_perf))  # ranks 0..N-1
-        rank = order[n_star] + 1
+        max_is = float(np.max(is_perf))
+        winners = np.flatnonzero(np.isclose(is_perf, max_is, rtol=0.0, atol=1e-12))
+        ranks = stats.rankdata(oos_perf, method="average")  # 1..N, tie-safe
+        rank = float(np.mean(ranks[winners]))
         w = rank / (N + 1)
         w = min(max(w, 1e-6), 1 - 1e-6)
         logits.append(math.log(w / (1.0 - w)))
 
-    logits_arr = np.asarray(logits)
-    pbo = float(np.mean(logits_arr <= 0.0)) if logits_arr.size else float("nan")
-    verdict = Verdict.LIKELY_NOISE.value if pbo > 0.5 else Verdict.MARGINAL.value
+    logits_arr = np.asarray(logits, dtype=float)
+    # Strict < 0 plus half-credit for exact median ties (logit == 0) so identical
+    # strategies or odd-N exact medians yield PBO = 0.50 rather than 1.0.
+    pbo = (
+        float(
+            np.mean((logits_arr < -1e-12).astype(float) + 0.5 * (np.abs(logits_arr) <= 1e-12).astype(float))
+        )
+        if logits_arr.size
+        else float("nan")
+    )
+    verdict = (
+        Verdict.LIKELY_NOISE.value
+        if pbo > 0.5
+        else Verdict.MARGINAL.value
+        if pbo > 0.2
+        else Verdict.ROBUST.value
+    )
     n_eff = round(n_eff_participation(M), 4)
     out = {
         "engine_version": current_engine_version(),

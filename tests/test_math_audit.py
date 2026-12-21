@@ -227,9 +227,9 @@ def test_zero_or_missing_final_close_skips_the_position() -> None:
         fill_timing="close",
         initial_capital=100_000,
     )
-    assert "error" not in zero_close
-    assert zero_close["trades"] == []
-    assert zero_close["n_bars"] == 2
+    # A non-positive close is missing. This leaves only one usable date.
+    assert "need >= 2 price bars" in zero_close["error"]
+    assert zero_close["n_bars"] == 1
 
     missing_close = run_backtest(
         signals,

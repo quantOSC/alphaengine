@@ -31,7 +31,7 @@ pytestmark = pytest.mark.golden
 
 GOLDEN_DIR = Path(__file__).resolve().parent
 FIXTURES_DIR = GOLDEN_DIR / "fixtures"
-EXPECTED_PATH = GOLDEN_DIR / "expected" / "wheel_goldens_v2.json"
+EXPECTED_PATH = GOLDEN_DIR / "expected" / "wheel_goldens_v3.json"
 
 
 def _load_ohlc_fixture() -> dict[str, list[dict[str, Any]]]:
@@ -336,7 +336,8 @@ def compute_all_golden_cases(tmp_root: Path) -> dict[str, dict[str, Any]]:
         rets = np.diff(arr) / arr[:-1]
         sig = np.sign(arr[fast - 1 : -1] - arr[:-fast])
         aligned_r = rets[fast - 1 :]
-        return (sig * aligned_r).tolist()
+        # Score every candidate on identical dates, after the longest warmup.
+        return (sig * aligned_r)[5 - fast :].tolist()
 
     wf_no_purge = walk_forward(
         _wf_bt, {"fast": [3, 5]}, data=prices11, n_windows=4, oos_fraction=0.25, purge_bars=0

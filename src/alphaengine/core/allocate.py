@@ -132,7 +132,11 @@ def risk_parity_weights(cov: np.ndarray, *, names: list[str] | None = None) -> d
     def objective(w: np.ndarray) -> float:
         w = np.clip(w, 1e-12, None)
         rc = w * (C @ w)
-        return float(np.sum((rc - rc.mean()) ** 2))
+        total_var = float(np.sum(rc))
+        if total_var <= 1e-24:
+            return 0.0
+        shares = rc / total_var
+        return float(np.sum((shares - 1.0 / n) ** 2))
 
     bounds = [(0.0, 1.0)] * n
     cons = {"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)}
@@ -168,14 +172,16 @@ def vol_target(
     periods_per_year: int = 252,
     method: str = "ewma",
     warm: int = 20,
+    max_leverage: float | None = 5.0,
     garch_var: np.ndarray | list[float] | dict[str, Any] | None = None,
     garch_converged: bool | None = None,
 ) -> dict[str, Any]:
     """Scalar overlay: leverage so forecast vol matches `target` (annualised).
 
     `method=ewma` is RiskMetrics. `method=garch` uses a supplied GARCH variance
-    path, or calibrates GARCH(1,1) on `returns` when none is supplied, falling
-    back to EWMA with ``converged=False`` when GARCH calibration does not converge.
+    path, or calibrates GARCH(1,1) causally on the warmup prefix of `returns`
+    and filters forward without lookahead, falling back to EWMA with
+    ``converged=False`` when GARCH calibration does not converge.
     """
     r = np.asarray(returns, dtype=float).reshape(-1)
     r = r[np.isfinite(r)]
@@ -196,7 +202,13 @@ def vol_target(
         return out_short
     ppy = max(int(periods_per_year), 1)
     tgt = float(target)
+    lev_cap = (
+        float(max_leverage)
+        if (max_leverage is not None and math.isfinite(float(max_leverage)) and float(max_leverage) > 0)
+        else None
+    )
     gvar = None
+    garch_warmup = 0
     conv = garch_converged
     if how == "garch":
         if isinstance(garch_var, dict):
@@ -209,24 +221,56 @@ def vol_target(
             if conv is None:
                 conv = bool(gvar.size == n)
         else:
+            from .process import MIN_OBS as _GARCH_MIN_OBS
             from .process import garch_calibrate
 
-            cal = garch_calibrate(r)
-            conv = bool(cal.get("converged", False)) if conv is None else bool(conv)
-            if cal.get("var_path") is not None:
-                gvar = np.asarray(cal["var_path"], dtype=float).reshape(-1)
-        if gvar is not None and gvar.size != n:
+            n_warm_g = min(max(int(warm), _GARCH_MIN_OBS), n - 1)
+            if n_warm_g >= _GARCH_MIN_OBS and n > n_warm_g:
+                cal = garch_calibrate(r[:n_warm_g], kind="returns")
+                conv = bool(cal.get("converged", False)) if conv is None else bool(conv)
+                if (
+                    conv
+                    and cal.get("omega") is not None
+                    and cal.get("alpha") is not None
+                    and cal.get("beta") is not None
+                ):
+                    mu_g = float(cal.get("mu") or 0.0)
+                    omega_g = float(cal["omega"])
+                    alpha_g = float(cal["alpha"])
+                    beta_g = float(cal["beta"])
+                    warm_vp = cal.get("var_path")
+                    s2 = (
+                        float(warm_vp[-1])
+                        if (warm_vp is not None and len(warm_vp))
+                        else float(np.var(r[:n_warm_g], ddof=1))
+                    )
+                    # Advance one step from last warmup shock into first OOS bar
+                    e_prev = float(r[n_warm_g - 1] - mu_g)
+                    s2 = max(omega_g + alpha_g * e_prev * e_prev + beta_g * s2, 1e-18)
+                    n_post_g = n - n_warm_g
+                    gvar = np.empty(n_post_g, dtype=float)
+                    for i, x in enumerate(r[n_warm_g:]):
+                        gvar[i] = max(s2, 1e-18)
+                        e_t = float(x - mu_g)
+                        s2 = max(omega_g + alpha_g * e_t * e_t + beta_g * s2, 1e-18)
+                    garch_warmup = n_warm_g
+            else:
+                conv = False
+        if gvar is not None and gvar.size != (n - garch_warmup):
             gvar = None
             conv = False
     if how == "garch" and gvar is not None and conv is not False:
+        r_eval = r[garch_warmup:]
         vol_ann = np.sqrt(np.clip(gvar, 0.0, None) * ppy)
         leverages = np.where(vol_ann <= 1e-12, 0.0, tgt / vol_ann)
-        scaled = r * leverages
-        realized = float(scaled.std(ddof=1) * math.sqrt(ppy)) if n > 1 else None
+        if lev_cap is not None:
+            leverages = np.minimum(leverages, lev_cap)
+        scaled = r_eval * leverages
+        realized = float(scaled.std(ddof=1) * math.sqrt(ppy)) if r_eval.size > 1 else None
         return {
             "target": tgt,
             "n_obs": n,
-            "n_warmup": 0,
+            "n_warmup": garch_warmup,
             "mean_leverage": round(float(leverages.mean()), _RND),
             "realized_vol": None if realized is None else round(realized, _RND),
             "ewma_lambda": float(ewma_lambda),
@@ -246,6 +290,8 @@ def vol_target(
     for i, x in enumerate(r[n_warmup:]):
         vol_ann = math.sqrt(max(var, 0.0) * ppy)
         lev = 0.0 if vol_ann <= 1e-12 else tgt / vol_ann
+        if lev_cap is not None:
+            lev = min(lev, lev_cap)
         leverages[i] = lev
         scaled[i] = x * lev
         var = lam * var + (1.0 - lam) * x * x
@@ -284,4 +330,4 @@ def cov_from_returns(
     if R.shape[0] < 2:
         raise ValueError("a covariance needs T >= 2.")
     X = R - R.mean(axis=0)
-    return (X.T @ X) / X.shape[0]
+    return (X.T @ X) / (X.shape[0] - 1)

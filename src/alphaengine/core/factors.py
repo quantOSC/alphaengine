@@ -119,12 +119,18 @@ def decompose_factors(
 
     rfr, _, _ = cash_rate(risk_free_rate)
     ppy = max(int(periods_per_year), 1)
-    hac_lags = _hac_lags(min_len)
-    y = np.array(portfolio_returns[-min_len:], dtype=float)
+    y_raw = np.array(portfolio_returns[-min_len:], dtype=float)
+    X_raw = np.column_stack([np.array(factor_returns[f][-min_len:], dtype=float) for f in factor_names])
+    mask = np.isfinite(y_raw) & np.all(np.isfinite(X_raw), axis=1)
+    y = y_raw[mask]
+    X = X_raw[mask]
+    n_obs = int(y.size)
+    if n_obs < 30:
+        return {"error": "Need 30+ finite observations"}
+
+    hac_lags = _hac_lags(n_obs)
     rf_per = rfr / ppy
     y_excess = y - rf_per
-
-    X = np.column_stack([np.array(factor_returns[f][-min_len:], dtype=float) for f in factor_names])
     if not factors_are_excess:
         X = X - rf_per
 
@@ -132,9 +138,9 @@ def decompose_factors(
     high_vif: list[str] = []
     if X.shape[1] >= 2:
         vifs = _compute_vif(X, factor_names)
-        high_vif = [f for f, v in vifs.items() if math.isfinite(v) and v > VIF_MAX_THRESHOLD]
+        high_vif = [f for f, v in vifs.items() if (not math.isnan(v)) and v > VIF_MAX_THRESHOLD]
 
-    X_const = sm.add_constant(X)
+    X_const = sm.add_constant(X, has_constant="add")
     model = sm.OLS(y_excess, X_const).fit(cov_type="HAC", cov_kwds={"maxlags": hac_lags})
 
     betas = {}
@@ -143,12 +149,14 @@ def decompose_factors(
         betas[name] = _clean(round(float(model.params[i + 1]), 4))
         tstats[name] = _clean(round(float(model.tvalues[i + 1]), 2))
 
+    mse = float(getattr(model, "mse_resid", float("nan")))
+    resid_sd = math.sqrt(mse) if (math.isfinite(mse) and mse >= 0.0) else float(np.std(model.resid, ddof=1))
     alpha_pvalue = float(model.pvalues[0])
     record(
         "factor_alpha",
         "annualised intercept of excess portfolio returns on the factor panel, HAC errors",
         inputs={
-            "n_observations": int(min_len),
+            "n_observations": n_obs,
             "risk_free_rate": rfr,
             "periods_per_year": ppy,
             "factors_are_excess": bool(factors_are_excess),
@@ -166,9 +174,9 @@ def decompose_factors(
         "factor_tstats": tstats,
         "r_squared": _clean(round(float(model.rsquared), 3)),
         "adj_r_squared": _clean(round(float(model.rsquared_adj), 3)),
-        "residual_vol": _clean(round(float(np.std(model.resid, ddof=1) * np.sqrt(ppy) * 100), 2)),
-        "residual_vol_ddof": 1,
-        "n_observations": int(min_len),
+        "residual_vol": _clean(round(float(resid_sd * np.sqrt(ppy) * 100), 2)),
+        "residual_vol_ddof": len(factor_names) + 1,
+        "n_observations": n_obs,
         **rate_fields(risk_free_rate),
         "periods_per_year": ppy,
         "factors_are_excess": bool(factors_are_excess),

@@ -2,6 +2,12 @@
   <img src="docs/assets/banner.png" alt="AlphaEngine: the research loop, on your machine" width="100%">
 </p>
 
+**AlphaEngine 3.0** · [Migration and numerical changes](docs/MIGRATING_TO_3.md) · [Connect an MCP client](mcp-server/README.md)
+
+Install `pip install "alphaengine[mcp]"` to use 22 local research tools with `alphaengine-mcp`.
+Calculations stay free and offline. Firm members can connect a shared quantOS workspace.
+
+
 <h1 align="center">AlphaEngine</h1>
 
 <p align="center">

@@ -410,7 +410,7 @@ def sweep(
             if r.ndim != 1 or r.size == 0:
                 raise ValueError(f"backtest_fn returned shape {r.shape}; expected a 1-D return series")
             if not np.all(np.isfinite(r)):
-                r = np.nan_to_num(r, nan=0.0, posinf=0.0, neginf=0.0)
+                raise ValueError("backtest_fn returned non-finite (NaN/Inf) returns")
         except Exception as exc:  # noqa: BLE001
             failed_trial = Trial(
                 index=i,
@@ -485,8 +485,10 @@ def sweep(
     # truncating would produce a PBO over series that do not line up in time.
     lengths = {c.size for c in columns}
     if len(lengths) > 1:
-        n = min(lengths)
-        columns = [c[-n:] for c in columns]
+        raise ValueError(
+            f"backtest_fn returned ragged series lengths across grid combinations ({sorted(lengths)}); "
+            "all configurations must align on the same observation span."
+        )
 
     result = SweepResult(
         trials=trials,

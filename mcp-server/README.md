@@ -1,29 +1,13 @@
-# AlphaEngine MCP Server
+# AlphaEngine MCP
 
-The AlphaEngine Model Context Protocol (MCP) server exposes validated quantitative financial analytics directly to LLM agents and clients (host `aemcp`, server name `alphaengine`).
+Use `pip install "alphaengine[mcp]==3.0.0"` in the Python environment your client can launch.
+Set its stdio command to `alphaengine-mcp` or the full path to that executable. No key is required.
 
-For the comprehensive tool reference, architecture specification, and security invariants, see [ALPHAENGINE_GATEWAY.md](../docs/ALPHAENGINE_GATEWAY.md).
+The Python registry contains 25 tools. The [tool catalog](../docs/ALPHAENGINE_GATEWAY.md) distinguishes 22 in-memory computations from
+three Python project helpers. The helpers are never registered on stdio. Review which inputs your
+MCP client shares with its model provider.
 
-## Architecture Overview
-
-* **Engine:** Powered canonically by `alphaengine==2.0.5`. All quantitative computations run directly through `alphaengine.core` and `alphaengine.mcp.registry`.
-* **25 Tools Registered:**
-  - **22 Deterministic In-Memory Tools:** Fully stateless compute engines (`backtest`, `score_backtest`, `deflated_sharpe`, `pbo_cscv`, `combinatorial_oos_stability`, `min_track_record_length`, `harvey_liu`, `performance_report`, `var_cvar`, `screen_universe`, `fama_macbeth`, `quantile_book`, `hrp`, `risk_parity`, `vol_target`, `denoise_cov`, `detone_cov`, `ewma_cov`, `dgp_stress`, `ou_process`, `gbm_process`, `jump_process`). Zero disk writes or session persistence.
-  - **3 Firm Account Tools:** Connected to workspace persistence and firm ledger (`my_universe`, `deliver_run`, `run_workflow`). Stores universe tracking, delivered runs, and workflow job states under `.alphaengine/`.
-* **Output Conventions:** Every figure-generating tool outputs standardized dictionary contracts containing `engine_version: "2.0.5"` and canonical `verdict` enums (`robust`, `marginal`, `likely_noise`, `unverified`).
-* **Conventions & Risk-Free Rate:** Standardized DGS3MO benchmark rate across all Sharpe ratio calculations.
-* **Data Source:** `yfinance` only.
-* **Security & Non-Goals:**
-  - No Python source upload or remote code execution.
-  - Coded workflows are strictly directed to the local CLI (`ae run --signal`) or the isolated runner.
-  - Zero secrets or client keys are transmitted or logged.
-
-## Installation & Pinned Dependency
-
-The MCP server environment installs `alphaengine` pinned with exact SHA256 wheel hashes:
-
-```bash
-pip install -r constraints/engine.txt
-```
-
-On server boot, the process verifies `alphaengine.__version__ == "2.0.5"` before registering tools.
+Firm members can connect over Streamable HTTP at `https://aemcp.up.railway.app/mcp` using OAuth
+or an organization key issued in Connect. Discover the hosted catalog dynamically. It includes
+workspace actions and uses its own versioned contracts. Local calculations are free.
+Solo uses curated calculations within the web app and has no hosted MCP access.
