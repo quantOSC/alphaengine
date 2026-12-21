@@ -66,6 +66,14 @@ Check the built artifacts:
 python -m twine check dist/*
 ```
 
+### Published 3.0.0 artifacts
+
+- PyPI wheel SHA-256 `bfa5d18d84a6cdc74b30ffc9037349c47b6abb1d38547bc2e7636a7839348b82`
+- PyPI source distribution SHA-256 `078f459eff12b7a14ccfa43634b7062cc515edf02c4bb09c4515f562f6d199bc`
+
+The pins apply to the [published artifacts](https://pypi.org/project/alphaengine/3.0.0/#files).
+Build local candidates in a separate output directory. Packaging tools and line endings may differ across hosts.
+
 ### Canonical 2.0.5 Built Artifact Digests (`QOS-173`, `QOS-175`)
 
 - **Wheel (`dist/alphaengine-2.0.5-py3-none-any.whl`):**

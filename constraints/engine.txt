@@ -1,4 +1,4 @@
 # Release pin with SHA-256 for the wheel and source distribution.
 alphaengine==3.0.0 \
-    --hash=sha256:e3e2f48f7aa26fd9cffd827e6162ce95cdec73aca5a3206a5c3082f23217afdc \
-    --hash=sha256:94328774ba59c4f8f58873c54751b0a8f3963fdffb51d004e37c06189a663683
+    --hash=sha256:bfa5d18d84a6cdc74b30ffc9037349c47b6abb1d38547bc2e7636a7839348b82 \
+    --hash=sha256:078f459eff12b7a14ccfa43634b7062cc515edf02c4bb09c4515f562f6d199bc
