@@ -214,25 +214,29 @@ The Python library (`import alphaengine`), every validation and portfolio math p
 ```bash
 pip install alphaengine
 
-# 1. Initialize a local workspace, register data, and track hypotheses (free, offline)
+# In an empty folder, use a wide prices.csv with a date column and positive closing prices.
 ae init --name equity-momentum
 ae data add prices.csv --name equities --asof-col date
-ae idea new "Cross-sectional 20d momentum holds net of costs" --kill-rule "DSR < 0.9" --family mom_20d
+ae idea new "Momentum survives trading costs" --kill-rule "DSR < 0.9" --family mom_20d
 
-# 2. Run built-in demos, coded signals, parameter sweeps, and process stress
-alphaengine demo
-alphaengine process
-ae run --signal research/momentum.py --data prices.csv
-
-# 3. Inspect cumulative trials per William's rule, diff runs, and export cited memos
+# Replace IDEA_ID with the ID printed above. Screening ranks candidates.
+ae run screen_universe --data equities --idea IDEA_ID --family mom_20d
 ae log --family mom_20d
 ae show HEAD
 ae report memo HEAD --format md
-
-# 4. Verify any sealed Study artifact offline without an account
 ae seal HEAD
-ae verify .alphaengine/studies/HEAD.json
+ae verify .alphaengine/studies/HEAD.json --data prices.csv
 ```
+
+Screening does not test a portfolio after costs. Register the trading rule and
+cost assumptions before evaluating performance. To repeat this check use the
+same installed version and original input. Use `ae diff` to inspect revisions.
+
+On the development branch, `ae seal HEAD --reference review.json` also writes
+a portable reference containing the study digest, engine version, trial count
+and a checksum. The file stays local until you choose to share it. Firm Connect
+can also read the original v2 study as an unverified reference. Keep full
+studies private. A checksum cannot establish who produced a result.
 
 ### 2. Connect for firms (`ae_live_` key verified server-side on network paths)
 
@@ -420,7 +424,7 @@ w = hrp_weights(cov, names=names)    # no matrix inverse; weights sum to one
 | `run <workflow>` | run one workflow or coded signal exactly as written | `local/remote` | shell + session |
 | `rerun <run> [--json]` | re-execute a local run and check hash, figure, and provenance parity | `local` | shell + session |
 | `watch <pipeline.yaml> [--interval SECONDS]` | re-run a declarative pipeline whenever a registered dataset file changes | `local` | shell + session |
-| `seal <study.json \| run \| idea>` | write canonical seal_version=2 content_sha256 into a study or run | `local` | shell + session |
+| `seal <study.json \| run \| idea> [--reference FILE]` | write canonical seal_version=2 content_sha256 into a study or run | `local` | shell + session |
 | `verify <study.json> [--data FILE] [--allow-code] [--json]` | verify a study.json seal, figure reproduction, and manifest provenance | `local` | shell + session |
 | `report <study.json> \| memo <idea \| run> [--format md \| pdf]` | send a study to quantOS (/api/me/runs/ingest), or export a cited memo | `local/remote` | shell + session |
 | `<anything else>` | ask in plain English; your model picks a workflow and drives it | `local/remote` | session |
@@ -505,6 +509,7 @@ w = hrp_weights(cov, names=names)    # no matrix inverse; weights sum to one
 | `--interval SECONDS` | polling interval in seconds for watch (default 1.0) |
 | `--cycles N` | number of polling cycles for watch before exiting (0 means continuous) |
 | `--version` | print engine_version, sync_contract, and wheel_sha256 |
+| `--reference FILE` | write a local study digest for a reviewer without notes, inputs or names |
 | `--allow-code` | permit importing external user project modules during verify |
 
 ### Examples
@@ -543,7 +548,7 @@ alphaengine rerun HEAD
 alphaengine rerun HEAD --json
 alphaengine watch examples/screen_validate_size.yaml
 alphaengine seal study.json
-alphaengine seal HEAD
+alphaengine seal HEAD --reference review.json
 alphaengine verify study.json
 alphaengine verify study.json --data prices.csv
 alphaengine report study.json

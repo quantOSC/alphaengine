@@ -208,6 +208,11 @@ FLAGS: dict[str, Flag] = {
         "",
         "print engine_version, sync_contract, and wheel_sha256",
     ),
+    "reference": Flag(
+        "--reference",
+        "FILE",
+        "write a local study digest for a reviewer without notes, inputs or names",
+    ),
     "allow_code": Flag(
         "--allow-code",
         "",
@@ -607,7 +612,7 @@ COMMANDS: tuple[Command, ...] = _question_commands() + (
     Command(
         verb="seal",
         group="run",
-        args="<study.json | run | idea>",
+        args="<study.json | run | idea> [--reference FILE]",
         scope="both",
         locality="local",
         supports_json=True,
@@ -617,8 +622,8 @@ COMMANDS: tuple[Command, ...] = _question_commands() + (
             "(`seal_version = 2`, matching the exact sync wire projection) and writes "
             "`content_sha256` into the study file."
         ),
-        examples=("alphaengine seal study.json", "alphaengine seal HEAD"),
-        flags=("json",),
+        examples=("alphaengine seal study.json", "alphaengine seal HEAD --reference review.json"),
+        flags=("json", "reference"),
     ),
     Command(
         verb="verify",

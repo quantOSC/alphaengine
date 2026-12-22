@@ -606,10 +606,10 @@ def submit(desk: Desk, line: str) -> bool:
     if verb == "seal":
         from ..cli import cmd_seal
 
-        toks = rest.split()
+        reference, toks = pop_flag(rest.split(), "--reference")
         json_p = "--json" in toks
         pos = [t for t in toks if not t.startswith("--")]
-        cmd_seal(_ns(desk, study_path=pos[0] if pos else "HEAD", json_out=json_p))
+        cmd_seal(_ns(desk, study_path=pos[0] if pos else "HEAD", json_out=json_p, reference=reference))
         return False
     if verb == "verify":
         from ..cli import cmd_verify

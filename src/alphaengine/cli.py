@@ -4957,6 +4957,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="path to study.json, run id, or idea id",
     )
 
+    sl.add_argument(
+        "--reference", metavar="FILE", help="also save a minimal local study reference for Firm Connect"
+    )
+
     vf = sub.add_parser(
         "verify",
         parents=[common],
@@ -5368,6 +5372,19 @@ def cmd_seal(args: argparse.Namespace) -> int:
     from .project import find_project
     from .study import compute_content_sha256, load, save
 
+    def export_reference(source: pathlib.Path) -> bool:
+        destination = getattr(args, "reference", None)
+        if not destination:
+            return True
+        from .handoff import write_reference
+
+        try:
+            write_reference(source, pathlib.Path(destination))
+        except (ValueError, OSError) as exc:
+            say(red(f"Could not export reference: {exc}"))
+            return False
+        return True
+
     target = str(getattr(args, "study_path", "") or "HEAD")
     json_out = bool(getattr(args, "json_out", False))
     path = pathlib.Path(target)
@@ -5386,6 +5403,8 @@ def cmd_seal(args: argparse.Namespace) -> int:
 
             mode = verify_study_mode(raw_disk) or verify_study_mode(study)
             if mode is not None:
+                if not export_reference(path):
+                    return 2
                 if json_out:
                     emit_json(
                         {
@@ -5421,6 +5440,8 @@ def cmd_seal(args: argparse.Namespace) -> int:
 
         study.seal()
         save(study, path)
+        if not export_reference(path):
+            return 2
         if json_out:
             emit_json({"path": str(path), "content_sha256": study.content_sha256, "study": study.to_dict()})
             return 0
@@ -5436,6 +5457,8 @@ def cmd_seal(args: argparse.Namespace) -> int:
             study, out_path = seal_from_project(proj, target)
         except Exception as exc:  # noqa: BLE001
             say(red(str(exc)))
+            return 2
+        if not export_reference(out_path):
             return 2
         if json_out:
             emit_json(
@@ -5508,6 +5531,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if not ok or prov_status is False:
         if prov_status is False:
             say(red("Verification failed (provenance drift / environment mismatch).") + f"  {path}")
+            if not getattr(args, "data", None) and "dataset_hashes" in (info.get("provenance") or {}).get(
+                "drift", {}
+            ):
+                say(yellow("Verify the original input explicitly with --data path/to/prices.csv."))
             prov = info.get("provenance") or {}
             for d_key, d_val in sorted((prov.get("drift") or {}).items()):
                 say(yellow(f"    provenance drift ({d_key}): {d_val}"))

@@ -1041,6 +1041,28 @@ def rerun_record_report(proj: Project, run_rec: dict[str, Any]) -> dict[str, Any
 
     figures_ok = len(mismatches) == 0
 
+    if kind == "workflow" and spec.get("data_path") and spec.get("data_object_sha256"):
+        # The project object reproduces parsed values. Check the original file
+        # independently too, without trusting a stored hash as current evidence.
+        import hashlib
+
+        from .datasets import get_dataset
+
+        flag = str(spec["data_path"])
+        try:
+            registration = get_dataset(proj, flag)
+        except KeyError:
+            registration = {}
+        source = (proj.root / str(registration.get("path") or flag)).resolve()
+        recorded = run_rec.get("dataset_hashes") or []
+        if (
+            len(recorded) > len(ds_hashes)
+            and source.is_relative_to(proj.root.resolve())
+            and source.is_file()
+            and source.suffix.lower() in {".csv", ".parquet", ".tsv"}
+        ):
+            ds_hashes.insert(0, hashlib.sha256(source.read_bytes()).hexdigest())
+
     rec_manifest = run_rec.get("manifest") if isinstance(run_rec.get("manifest"), Mapping) else None
     rec_rf = (rec_manifest or {}).get("risk_free") or {}
     rf_arg = rec_rf.get("annual_rate") if rec_rf.get("source") == "caller" else None
